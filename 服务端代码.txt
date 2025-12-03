@@ -1,0 +1,5613 @@
+服务端：block_epoll_net.h
+#ifndef BLOCK_EPOLL_NET_H
+#define BLOCK_EPOLL_NET_H
+
+#include <stdlib.h>
+#include <stdio.h>
+#include <stdio.h>
+#include <sys/socket.h>
+#include <sys/epoll.h>
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
+#include <string.h>
+#include <time.h>
+#include<iostream>
+#include<vector>
+#include<list>
+#include<map>
+
+#include"Thread_pool.h"
+
+#define MAX_EVENTS 4096
+using namespace  std;
+
+//阻塞IO epoll
+
+
+class Block_Epoll_Net;
+
+//数据缓存
+struct DataBuffer
+{
+    DataBuffer( Block_Epoll_Net* _pNet,  int _sock , char* _buf , int _nlen )
+        :pNet(_pNet),sockfd(_sock),buf(_buf),nlen(_nlen){}
+
+    Block_Epoll_Net* pNet;
+    int sockfd;
+    char* buf;
+    int nlen;
+
+};
+
+template<class K , class V>
+struct MyMap
+{
+public:
+    MyMap(){
+        pthread_mutex_init(&m_lock , NULL);
+    }
+
+    //获取的结果 找不到 如果是对象 v  如果是指针 应该是NULL 规定该函数使用时, 调用是确保一定有
+    bool find( K k , V& v)
+    {
+        pthread_mutex_lock(&m_lock );
+		if( m_map.count(k) == 0 ){
+			pthread_mutex_unlock(&m_lock );
+			return false;
+		}
+		v = m_map[k];
+		pthread_mutex_unlock(&m_lock );
+		return true;
+    }
+    void insert( K k , V v)
+    {
+        pthread_mutex_lock(&m_lock );
+        m_map[k] = v;
+        pthread_mutex_unlock(&m_lock );
+    }
+    void erase(K k )
+    {
+        pthread_mutex_lock(&m_lock );
+        m_map.erase(k);
+        pthread_mutex_unlock(&m_lock );
+    }
+    bool IsExist( K k )
+    {
+        bool flag = false;
+        pthread_mutex_lock(&m_lock );
+        if( m_map.count(k) > 0 )
+            flag = true;
+        pthread_mutex_unlock(&m_lock );
+        return flag;
+    }
+private:
+    pthread_mutex_t m_lock;
+    map<K , V> m_map;
+};
+
+
+//事件结构
+struct myevent_s {
+
+    int fd; //cfd listenfd
+    int epoll_fd; //epoll_create 句柄
+    int events; //EPOLLIN EPLLOUT
+    int status;/* status:1表示在监听事件中，0表示不在 */
+    Block_Epoll_Net* pNet;
+
+    myevent_s(Block_Epoll_Net* _pNet)
+    {
+        this->pNet = _pNet;
+    }
+    void eventset(int fd ,int efd/*epoll_create返回的句柄*/)
+    {
+        this->fd = fd;
+        this->events = 0;
+        this->status = 0;
+        epoll_fd = efd;
+    }
+    //上监听树
+    void eventadd( int events)
+    {
+        struct epoll_event epv = {0, {0}};
+        int op;
+        epv.data.ptr = this;
+        epv.events = this->events = events;
+        if (this->status == 1) {
+            op = EPOLL_CTL_MOD;
+        }
+        else {
+            op = EPOLL_CTL_ADD;
+            this->status = 1;
+        }
+        int ret = epoll_ctl(epoll_fd, op, this->fd, &epv);
+        if (ret < 0)
+            printf("event add failed [fd=%d], events[%d]\n", this->fd, events);
+
+        return;
+    }
+    //下监听树
+    void eventdel()
+    {
+        struct epoll_event epv = {0, {0}};
+        if (this->status != 1)
+            return;
+        epv.data.ptr = this;
+        this->status = 0;
+        epoll_ctl(epoll_fd, EPOLL_CTL_DEL, this->fd, &epv);
+        return;
+    }
+};
+
+
+class Block_Epoll_Net
+{
+public:
+    Block_Epoll_Net(){}
+    ~Block_Epoll_Net(){}
+    //由于服务器 不会主动关闭, 没有写回收
+public:
+
+    //初始化 采用回调的方式, 解决数据接收处理
+    bool InitNet(int port , void (*recv_callback)( int , char* , int ));
+    //epoll事件循环
+    void EventLoop();
+    //发送数据
+    int SendData(int fd, char* szbuf , int nlen );
+
+    //socket 设置
+    static void setNonBlockFd( int fd );
+    static void setRecvBufSize(int fd);
+    static void setSendBufSize(int fd);
+    static void setNoDelay(int fd);
+private:
+    //接收处理回调函数
+    void (*m_recv_callback)( int , char* , int );
+    //初始线程池
+    bool InitThreadPool();
+    /*接收数据和处理在两个线程完成 避免相互影响*/
+    //线程函数 处理数据包
+    static void *Buffer_Deal(void *arg);
+    //线程函数 接收数据
+    static void *recv_task(void *arg);
+
+    //epoll事件处理
+    void accept_event();
+    void recv_event(myevent_s *ev); //接收: 事件到来recv_event --> 接收数据 recv_task -> 处理 Buffer_Deal
+    void epollout_event(myevent_s *ev);
+    //监听套接字对应的是事件
+    myevent_s * m_listenEv;
+    //监听套接字
+    int m_listenfd;
+    // epoll_create 句柄
+    int m_epoll_fd;
+
+    //每一个套接字 对应一个事件结构
+    /*map*/MyMap< int , myevent_s*> m_mapSockfdToEvent;
+    /* 事件循环使用 */
+    struct epoll_event events[MAX_EVENTS+1];
+    //线程池相关
+    thread_pool *m_threadpool;
+
+
+};
+
+#endif // BLOCK_EPOLL_NET_H
+
+Thread_pool.h:
+#ifndef _THREADPOOL_H
+#define _THREADPOOL_H
+#include "packdef.h"
+
+
+typedef struct
+{
+    void * (*task)(void*);
+    void * arg;
+} task_t;
+
+typedef struct STRU_POOL_T
+{
+    STRU_POOL_T( int max,int min,int que_max );
+    int thread_max;
+    int thread_min;
+    int thread_alive;
+    int thread_busy;
+    int thread_shutdown;
+    int thread_wait;
+    int queue_max;
+    int queue_cur;
+    int queue_front;
+    int queue_rear;
+    pthread_cond_t not_full;
+    pthread_cond_t not_empty;
+    pthread_mutex_t lock;
+    task_t * queue_task;
+    pthread_t *tids;
+    pthread_t manager_tid;
+} pool_t;
+
+class thread_pool
+{
+public:
+    bool Pool_create(int,int,int);
+    void pool_destroy();
+    int Producer_add( void *(*)(void*),void*);
+    static void * Custom(void*);
+    static void * Manager(void*);
+
+    static int if_thread_alive(pthread_t);
+private:
+    pool_t * m_pool;
+};
+
+
+
+#endif
+packdef.h:
+
+#pragma once
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <sys/epoll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <errno.h>
+#include "err_str.h"
+#include <malloc.h>
+
+#include<iostream>
+#include<map>
+#include<list>
+
+
+//边界值
+#define _DEF_SIZE           45
+#define _DEF_BUFFERSIZE     1000
+#define _DEF_PORT           8000
+#define _DEF_SERVERIP       "0.0.0.0"
+#define _DEF_LISTEN         128
+#define _DEF_EPOLLSIZE      4096
+#define _DEF_IPSIZE         16
+#define _DEF_COUNT          10
+#define _DEF_TIMEOUT        10
+#define _DEF_SQLIEN         400
+#define TRUE                true
+#define FALSE               false
+
+
+
+/*-------------数据库信息-----------------*/
+#define _DEF_DB_NAME    "NetDisk"
+#define _DEF_DB_IP      "localhost"
+#define _DEF_DB_USER    "root"
+#define _DEF_DB_PWD     "colin123"
+/*--------------------------------------*/
+#define _MAX_PATH          (260)
+#define _MAX_PATH_SIZE           (260)
+#define _DEF_BUFFER         (4096)
+#define _DEF_CONTENT_SIZE	(1024)
+#define _MAX_SIZE           (40)
+
+//自定义协议   先写协议头 再写协议结构
+//登录 注册 获取好友信息 添加好友 聊天 发文件 下线请求
+#define _DEF_PACK_BASE	(10000)
+#define _DEF_PACK_COUNT (100)
+
+//注册
+#define _DEF_PACK_REGISTER_RQ	(_DEF_PACK_BASE + 0 )
+#define _DEF_PACK_REGISTER_RS	(_DEF_PACK_BASE + 1 )
+//登录
+#define _DEF_PACK_LOGIN_RQ	(_DEF_PACK_BASE + 2 )
+#define _DEF_PACK_LOGIN_RS	(_DEF_PACK_BASE + 3 )
+
+
+//返回的结果
+//注册请求的结果
+#define tel_is_exist		(0)
+#define name_is_exist		(1)
+#define register_success	(2)
+//登录请求的结果
+#define tel_not_exist		(0)
+#define password_error		(1)
+#define login_success		(2)
+
+
+typedef int PackType;
+
+//协议结构
+//注册
+typedef struct STRU_REGISTER_RQ
+{
+    STRU_REGISTER_RQ():type(_DEF_PACK_REGISTER_RQ)
+    {
+        memset( tel  , 0, sizeof(tel));
+        memset( name  , 0, sizeof(name));
+        memset( password , 0, sizeof(password) );
+    }
+    //需要手机号码 , 密码, 昵称
+    PackType type;
+    char tel[_MAX_SIZE];
+    char name[_MAX_SIZE];
+    char password[_MAX_SIZE];
+
+}STRU_REGISTER_RQ;
+
+typedef struct STRU_REGISTER_RS
+{
+    //回复结果
+    STRU_REGISTER_RS(): type(_DEF_PACK_REGISTER_RS) , result(register_success)
+    {
+    }
+    PackType type;
+    int result;
+
+}STRU_REGISTER_RS;
+
+//登录
+typedef struct STRU_LOGIN_RQ
+{
+    //登录需要: 手机号 密码
+    STRU_LOGIN_RQ():type(_DEF_PACK_LOGIN_RQ)
+    {
+        memset( tel , 0, sizeof(tel) );
+        memset( password , 0, sizeof(password) );
+    }
+    PackType type;
+    char tel[_MAX_SIZE];
+    char password[_MAX_SIZE];
+
+}STRU_LOGIN_RQ;
+
+typedef struct STRU_LOGIN_RS
+{
+    // 需要 结果 , 用户的id
+    STRU_LOGIN_RS(): type(_DEF_PACK_LOGIN_RS) , result(login_success),userid(0)
+    {
+        memset(name,0,sizeof(name));
+    }
+    PackType type;
+    int result;
+    int userid;
+    char name[_MAX_SIZE];
+
+}STRU_LOGIN_RS;
+
+
+struct UserInfo{
+    int userid;
+    std::string name;
+    int clientfd;
+};
+
+using namespace std;
+//**文件上传封装**
+////////////////////文件信息/////////////////
+struct FileInfo
+{
+
+    FileInfo():fid(0) , size(0),fileFd( 0 ), pos(0){
+
+    }
+
+    int fid;
+    string name;
+    string dir;//网盘目录
+    string time;
+    int size;//int 32位 最大值2GB -假定文件都是2G最大
+    string md5;
+    string type;
+    string absolutePath;//文件本地绝对路径
+
+    int pos; //上传或下载到什么位置
+
+    //文件描述符
+    int fileFd;
+};
+
+////////////////////文件上传/////////////////
+//上传文件请求
+#define _DEF_PACK_UPLOAD_FILE_RQ       (_DEF_PACK_BASE + 4 )
+//上传文件回复
+#define _DEF_PACK_UPLOAD_FILE_RS       (_DEF_PACK_BASE + 5 )
+
+//文件内容请求
+#define _DEF_PACK_FILE_CONTENT_RQ       (_DEF_PACK_BASE + 6 )
+//文件内容回复
+#define _DEF_PACK_FILE_CONTENT_RS       (_DEF_PACK_BASE + 7 )
+
+
+//上传文件请求
+struct STRU_UPLOAD_FILE_RQ
+{
+    STRU_UPLOAD_FILE_RQ():type(_DEF_PACK_UPLOAD_FILE_RQ)
+      ,userid(0),size(0),timestamp(0){
+        memset( fileName , 0, sizeof(fileName) );
+        memset( dir , 0, sizeof(dir) );
+        memset( md5 , 0, sizeof(md5) );
+        memset( fileType , 0, sizeof(fileType) );
+        memset( time , 0, sizeof(time) );
+    }
+    PackType type;
+    int timestamp;//时间戳用于区分不同任务
+    int userid; //服务器与时间戳配合,区分不同任务
+    char fileName[_MAX_PATH_SIZE]; //上传文件名字
+    int size;//大小
+    char dir[_MAX_PATH_SIZE];//上传到什么目录
+    char md5[_MAX_SIZE]; //上传文件的md5, 用于验证文件是否完整无误
+    char fileType[_MAX_SIZE];//文件类型
+    char time[_MAX_SIZE]; //上传时间
+};
+
+//上传文件回复
+struct STRU_UPLOAD_FILE_RS
+{
+    STRU_UPLOAD_FILE_RS(): type(_DEF_PACK_UPLOAD_FILE_RS)
+      , userid(0), fileid(0),result(1),timestamp(0){
+
+    }
+    PackType type;
+    int timestamp;//时间戳用于区分不同任务
+    int userid;//用户id
+    int fileid; //文件id
+    int result; //结果
+};
+
+
+//文件内容请求
+struct STRU_FILE_CONTENT_RQ
+{
+    STRU_FILE_CONTENT_RQ():type(_DEF_PACK_FILE_CONTENT_RQ),
+        userid(0),fileid(0),len(0),timestamp(0){
+        memset( content , 0 , sizeof(content));
+    }
+    PackType type;
+    int timestamp;//时间戳用于区分不同任务
+    int userid;//用户id
+    int fileid;//文件id
+    char content[_DEF_BUFFER];//文件内容 也叫文件块   _DEF_BUFFER  4096
+    int len;//文件内容长度
+};
+
+//文件内容回复
+struct STRU_FILE_CONTENT_RS
+{
+    STRU_FILE_CONTENT_RS():type(_DEF_PACK_FILE_CONTENT_RS),
+        userid(0),fileid(0),result(1),len(0),timestamp(0){
+
+    }
+    PackType type;
+    int timestamp;//时间戳用于区分不同任务
+    int userid;//用户id
+    int fileid;//文件id
+    int result;//结果
+    int len;//文件内容长度
+
+};
+
+/////////////////////// 获取文件信息 ///////////////////////
+
+//文件内容请求
+#define _DEF_PACK_GET_FILE_INFO_RQ       (_DEF_PACK_BASE + 8 )
+//文件内容回复
+#define _DEF_PACK_GET_FILE_INFO_RS       (_DEF_PACK_BASE + 9 )
+#define _DEF_TYPE_LEN      (10)
+
+//获取文件信息请求
+struct STRU_GET_FILE_INFO_RQ
+{
+    STRU_GET_FILE_INFO_RQ():type(_DEF_PACK_GET_FILE_INFO_RQ),userid(0){
+        memset(dir,0,sizeof(dir));
+    }
+
+    PackType type;
+    int userid;
+    char dir[_MAX_PATH_SIZE];
+};
+
+//文件信息
+struct STRU_FILE_INFO
+{
+    STRU_FILE_INFO():fileid(0),size(0){
+        memset(name,0,sizeof(name));
+        memset(time,0,sizeof(time));
+        memset(fileType,0,sizeof(fileType));
+    }
+    int fileid;
+    char name[260];
+    char time[40];
+    int size;
+    char fileType[_DEF_TYPE_LEN];
+};
+
+//获取文件信息回复
+struct STRU_GET_FILE_INFO_RS
+{
+    STRU_GET_FILE_INFO_RS():type(_DEF_PACK_GET_FILE_INFO_RS),count(0){
+        memset(dir,0,sizeof(dir));
+    }
+    void init(){
+        type = _DEF_PACK_GET_FILE_INFO_RS;
+        count = 0;
+        memset(dir,0,sizeof(dir));
+    }
+    PackType type;
+    char dir[_MAX_PATH_SIZE];
+    int count;
+    //文件信息数组
+    STRU_FILE_INFO fileInfo[]; // 柔性数组
+};
+
+////////////////////文件下载/////////////////
+//下载文件请求
+#define _DEF_PACK_DOWNLOAD_FILE_RQ			(_DEF_PACK_BASE + 10 )
+
+//下载文件夹请求
+#define _DEF_PACK_DOWNLOAD_FOLDER_RQ		(_DEF_PACK_BASE + 11 )
+
+//下载文件回复
+#define _DEF_PACK_DOWNLOAD_FILE_RS			(_DEF_PACK_BASE + 12 )
+
+//下载文件头请求
+#define _DEF_PACK_FILE_HEADER_RQ			(_DEF_PACK_BASE + 13 )
+
+//下载文件头回复
+#define _DEF_PACK_FILE_HEADER_RS			(_DEF_PACK_BASE + 14 )
+
+
+
+//下载文件请求
+struct STRU_DOWNLOAD_FILE_RQ
+{
+    STRU_DOWNLOAD_FILE_RQ():type(_DEF_PACK_DOWNLOAD_FILE_RQ)
+      ,userid(0),fileid(0),timestamp(0){
+        memset( dir , 0, sizeof(dir) );
+    }
+    PackType type;
+    int timestamp;//时间戳用于区分不同任务
+    int userid; //服务器与时间戳配合,区分不同任务
+    int fileid; //文件id
+    char dir[ _MAX_PATH_SIZE ]; //文件所属目录
+
+};
+
+//下载文件夹请求
+struct STRU_DOWNLOAD_FOLDER_RQ
+{
+    STRU_DOWNLOAD_FOLDER_RQ():type(_DEF_PACK_DOWNLOAD_FOLDER_RQ)
+      ,userid(0),fileid(0),timestamp(0){
+        memset( dir , 0, sizeof(dir) );
+    }
+    PackType type;
+    int timestamp;//时间戳用于区分不同任务
+    int userid; //服务器与时间戳配合,区分不同任务
+    int fileid; //文件id
+    char dir[ _MAX_PATH_SIZE ]; //文件所属目录
+
+};
+
+//下载文件夹头请求40
+#define _DEF_PACK_FOLDER_HEADER_RQ			(_DEF_PACK_BASE + 24 )
+//文件夹头请求
+struct STRU_FOLDER_HEADER_RQ
+{
+    STRU_FOLDER_HEADER_RQ():type(_DEF_PACK_FOLDER_HEADER_RQ)
+      ,fileid(0),timestamp(0){
+        memset( fileName , 0, sizeof(fileName) );
+        memset( dir , 0, sizeof(dir) );
+    }
+    PackType type;
+    int timestamp;
+    int fileid;
+    char fileName[_MAX_PATH_SIZE];
+    char dir[_MAX_PATH_SIZE];//路径
+};
+
+//下载文件回复 ( 一般也不会出现问题, 所以这个包也不用 )
+struct STRU_DOWNLOAD_FILE_RS
+{
+    STRU_DOWNLOAD_FILE_RS():type(_DEF_PACK_DOWNLOAD_FILE_RS)
+    ,timestamp(0),userid(0),fileid(0),result(1){
+    }
+    PackType type;
+    int timestamp;//时间戳用于区分不同任务
+    int userid; //服务器与时间戳配合,区分不同任务
+    int fileid; //文件id
+    int result; //结果
+};
+
+//文件头请求
+struct STRU_FILE_HEADER_RQ
+{
+    STRU_FILE_HEADER_RQ():type(_DEF_PACK_FILE_HEADER_RQ)
+      ,fileid(0),size(0),timestamp(0){
+        memset( fileName , 0, sizeof(fileName) );
+        memset( dir , 0, sizeof(dir) );
+        memset( md5 , 0, sizeof(md5) );
+        memset( fileType , 0, sizeof(fileType) );
+    }
+    PackType type;
+    int timestamp;
+    int fileid;
+    char fileName[_MAX_PATH_SIZE];
+    int size;//大小
+    char dir[_MAX_PATH_SIZE];//路径
+    char md5[_MAX_SIZE];
+    char fileType[_MAX_SIZE];//文件类型
+};
+
+//文件头回复
+struct STRU_FILE_HEADER_RS
+{
+    STRU_FILE_HEADER_RS(): type(_DEF_PACK_FILE_HEADER_RS)
+      , userid(0), fileid(0),result(1),timestamp(0){
+
+    }
+    PackType type;
+    int timestamp;
+    int userid;
+    int fileid;
+    int result;
+};
+
+
+//////////////////新建文件夹/////////////////////
+//新建文件夹请求
+#define _DEF_PACK_ADD_FOLDER_RQ       (_DEF_PACK_BASE + 15 )
+//新建文件夹回复
+#define _DEF_PACK_ADD_FOLDER_RS       (_DEF_PACK_BASE + 16 )
+
+//新建文件夹请求
+struct STRU_ADD_FOLDER_RQ
+{
+    STRU_ADD_FOLDER_RQ():type(_DEF_PACK_ADD_FOLDER_RQ)
+      ,timestamp(0),userid(0){
+        memset( fileName , 0, sizeof(fileName) );
+        memset( dir , 0, sizeof(dir) );
+        memset( time , 0, sizeof(time) );
+    }
+    PackType type;
+    int timestamp;
+    int userid;
+    char fileName[_MAX_PATH_SIZE];
+    char dir[_MAX_PATH_SIZE];//路径
+    char time[_MAX_SIZE]; //上传时间
+};
+
+//新建文件夹回复
+struct STRU_ADD_FOLDER_RS
+{
+    STRU_ADD_FOLDER_RS(): type(_DEF_PACK_ADD_FOLDER_RS)
+     ,timestamp(0) ,userid(0), result(1){
+
+    }
+    PackType type;
+    int timestamp;
+    int userid;
+    int result;
+};
+
+
+//////////快传（秒传）/////////////////
+//秒传回复
+#define _DEF_PACK_QUICK_UPLOAD_RS       (_DEF_PACK_BASE + 17 )
+struct STRU_QUICK_UPLOAD_RS
+{
+    STRU_QUICK_UPLOAD_RS():type( _DEF_PACK_QUICK_UPLOAD_RS )
+    ,timestamp(0) , userid(0) , result(1){
+    }
+    PackType type;
+    int timestamp;
+    int userid;
+    int result;
+};
+
+
+///////////////分享文件/////////////////
+//////分享文件请求
+#define _DEF_PACK_SHARE_FILE_RQ      (_DEF_PACK_BASE + 18 )
+
+//////分享文件回复
+#define _DEF_PACK_SHARE_FILE_RS      (_DEF_PACK_BASE + 19 )
+
+//分享文件请求：包含 谁 分享 什么目录下面的 哪些文件（文件id 数组）  分享时间
+struct STRU_SHARE_FILE_RQ
+{
+    void init(){
+        type = _DEF_PACK_SHARE_FILE_RQ;
+        userid = 0;
+        memset( dir , 0 , sizeof(dir) );
+        memset( shareTime , 0 , sizeof(shareTime) );
+        itemCount = 0;
+    }
+    PackType type;
+    int userid;
+    char dir[_MAX_PATH_SIZE ];
+    char shareTime[_MAX_SIZE];
+    int itemCount;
+    int fileidArray[];
+};
+
+//收到回复，就刷新分享列表
+struct STRU_SHARE_FILE_RS{
+    STRU_SHARE_FILE_RS():type(_DEF_PACK_SHARE_FILE_RS),result(0){
+
+    }
+     PackType type;
+     int result;
+};
+
+//////////刷新分享列表////////////////
+//获取自己的分享请求
+#define _DEF_PACK_MY_SHARE_RQ       (_DEF_PACK_BASE + 20)
+//获取自己的分享回复
+#define _DEF_PACK_MY_SHARE_RS        (_DEF_PACK_BASE + 21 )
+
+//获取自己的分享请求 谁获取 考虑加个时间，比如获取半个月的todo
+struct STRU_MY_SHARE_RQ{
+    STRU_MY_SHARE_RQ ():type ( _DEF_PACK_MY_SHARE_RQ ) , userid (0){
+
+    }
+    PackType type;
+    int userid;// 考虑加入时间 获取指定时间范围的分享
+};
+
+//分享文件信息：名字 大小 分享时间 链接 (密码 todo)
+struct STRU_MY_SHARE_FILE{
+    char name[_MAX_PATH_SIZE];
+    int size;
+    char time[_MAX_SIZE];
+    int shareLink;
+};
+//获取自己的分享回复 分享文件的列表 文件：名字 大小 分享时间 链接 (密码 todo)
+struct STRU_MY_SHARE_RS{
+    void init(){
+        type = _DEF_PACK_MY_SHARE_RS;
+        itemCount = 0;
+    }
+    PackType type;
+    int itemCount;
+    STRU_MY_SHARE_FILE items[];
+};
+
+
+/////////////////////////////获取分享//////////////////////////////////
+//获取分享请求
+#define _DEF_PACK_GET_SHARE_RQ       (_DEF_PACK_BASE + 22 )
+//获取分享回复
+#define _DEF_PACK_GET_SHARE_RS       (_DEF_PACK_BASE + 23 )
+
+//获取分享
+struct STRU_GET_SHARE_RQ
+{
+    STRU_GET_SHARE_RQ():type(_DEF_PACK_GET_SHARE_RQ)
+      ,userid(0), shareLink(0){
+        memset(dir , 0 , sizeof(dir));
+        memset(time , 0 , sizeof(time));
+    }
+    PackType type;
+    int userid;
+    int shareLink; // 9位 首位是1-9 数字
+    char dir[_MAX_PATH_SIZE];
+    char time[_MAX_SIZE];
+    //直接加载这个路径下面
+};
+
+//获取分享回复 :收到刷新
+struct STRU_GET_SHARE_RS
+{
+    STRU_GET_SHARE_RS():type(_DEF_PACK_GET_SHARE_RS)
+      ,result(0) {
+        memset(dir , 0 , sizeof(dir));
+    }
+    PackType type;
+    int result;
+    char dir[_MAX_PATH_SIZE];
+};
+
+
+//////////////////删除文件///////////////////
+//删除文件请求
+#define _DEF_PACK_DELETE_FILE_RQ       (_DEF_PACK_BASE + 25 )
+//删除文件回复
+#define _DEF_PACK_DELETE_FILE_RS       (_DEF_PACK_BASE + 26 )
+
+//删除文件请求 : 某人 删除某路径下的 某文件 fileid数组
+struct STRU_DELETE_FILE_RQ
+{
+    void init()
+    {
+        type = _DEF_PACK_DELETE_FILE_RQ;
+        userid = 0;
+        fileCount = 0;
+        memset( dir , 0 , sizeof(dir) );
+    }
+    PackType type;
+    int userid;
+    char dir[_MAX_PATH_SIZE];
+    int fileCount;
+    int fileidArray[];
+};
+
+//删除文件回复
+struct STRU_DELETE_FILE_RS
+{
+    STRU_DELETE_FILE_RS():type(_DEF_PACK_DELETE_FILE_RS)
+      ,result(1){
+        memset( dir , 0 , sizeof(dir) );
+    }
+    PackType type;
+    int result;
+    char dir[_MAX_PATH_SIZE];
+};
+
+
+TCPKernel.h:
+#ifndef _TCPKERNEL_H
+#define _TCPKERNEL_H
+
+
+#include"block_epoll_net.h"
+#include "Mysql.h"
+
+
+//类成员函数指针 , 用于定义协议映射表
+class TcpKernel;
+typedef int sock_fd;
+
+
+#define NetPackMap(a)  TcpKernel::GetInstance()->m_NetPackMap[ a - _DEF_PACK_BASE ]
+
+class CLogic;
+typedef void (CLogic::*PFUN)(sock_fd,char*,int nlen);
+
+class TcpKernel
+{
+public:
+    //单例模式
+    static TcpKernel* GetInstance();
+
+    //开启核心服务
+    int Open(int port);
+    //初始化随机数
+    void initRand();
+    //设置协议映射
+    void setNetPackMap();
+    //关闭核心服务
+    void Close();
+    //处理网络接收
+    static void DealData(sock_fd clientfd, char*szbuf, int nlen);
+    //事件循环
+    void EventLoop();
+    //发送数据
+    void SendData( sock_fd clientfd, char*szbuf, int nlen );
+
+private:
+    TcpKernel();
+    ~TcpKernel();
+    //数据库
+    CMysql * m_sql;
+    //网络
+    Block_Epoll_Net * m_tcp;
+    //协议映射表
+    PFUN m_NetPackMap[_DEF_PACK_COUNT];
+
+    CLogic* m_logic;
+    friend class CLogic;
+};
+
+#endif
+block_epoll_net.cpp:
+#include "block_epoll_net.h"
+
+
+bool Block_Epoll_Net::InitNet(int port, void (*recv_callback)(int, char *, int))
+{
+    m_recv_callback = recv_callback;
+    InitThreadPool();
+
+    int flags = 1;
+    int ret = 0;
+    m_listenEv = new myevent_s(this);
+
+    //creat a tcp socket
+    m_listenfd = socket(AF_INET, SOCK_STREAM, 0);
+    if ( m_listenfd  == -1 ){
+        perror("create socket error");
+        return false;
+    }
+
+    //set REUSERADDR
+    ret = setsockopt(m_listenfd, SOL_SOCKET, SO_REUSEADDR, (char *)&flags, sizeof(flags));
+    if ( ret == -1 ){
+        perror("setsockopt error");
+        return false;
+    }
+
+    //监听套接字m_listenfd 采用 LT 非阻塞模式
+    //set NONBLOCK
+    setNonBlockFd( m_listenfd );
+
+    struct sockaddr_in local_addr;
+    bzero( &local_addr , sizeof(sockaddr_in) );
+    //set address
+    local_addr.sin_family = AF_INET;
+    local_addr.sin_port = htons(port);
+    local_addr.sin_addr.s_addr = INADDR_ANY;
+
+    //bind addr
+    ret = bind(m_listenfd, (struct sockaddr *)&local_addr, sizeof(struct sockaddr_in));
+    if( ret == -1 ) {
+        perror("bind error");
+        close(m_listenfd);
+        return false;
+    }
+
+    if (listen(m_listenfd, 128) == -1 ){
+        perror("listen error");
+        close(m_listenfd);
+        return false;
+    }
+
+    //create epoll
+    m_epoll_fd = epoll_create( MAX_EVENTS );
+
+    m_listenEv->eventset(m_listenfd ,m_epoll_fd );
+    //将监听套接字 添加到epoll中 , 模式LT 非阻塞
+    m_listenEv->eventadd( EPOLLIN);
+
+
+    return true;
+}
+
+bool Block_Epoll_Net::InitThreadPool()
+{
+
+    m_threadpool = new thread_pool;
+
+    //创建拥有10个线程的线程池 最大线程数200 环形队列最大值50000
+    if( (m_threadpool->Pool_create(200,10,50000)) == false )
+    {
+        perror("Create Thread_Pool Failed:");
+        exit(-1);
+    }
+
+    return true;
+}
+
+void Block_Epoll_Net::EventLoop()
+{
+    printf("EventLoop:server running\n");
+    int  i = 0;
+    while (1) {
+
+        /* 等待事件发生 */
+        int nfd = epoll_wait( m_epoll_fd, events, MAX_EVENTS+1, 1000);
+        if (nfd < 0) {
+            printf("epoll_wait error, exit\n");
+//            break;
+            continue;
+        }
+        for (i = 0; i < nfd; i++) {
+            struct myevent_s *ev = (struct myevent_s *)events[i].data.ptr;
+            int fd = ev->fd;
+            if ( (events[i].events & EPOLLIN) ) {
+                if( fd == m_listenfd )
+                    accept_event();
+                else
+                    recv_event( ev );
+            }
+            if ((events[i].events & EPOLLOUT) ) {
+                epollout_event( ev );
+            }
+        }
+    }
+}
+
+void Block_Epoll_Net::accept_event()
+{
+    struct sockaddr_in caddr;
+    socklen_t len = sizeof(caddr);
+    int clientfd ;
+    if ((clientfd = accept(m_listenfd, (struct sockaddr *)&caddr, &len)) == -1) {
+        if (errno != EAGAIN && errno != EINTR) {
+            /* 暂时不做出错处理 */
+        }
+        printf("%s: accept, %s\n", __func__, strerror(errno));
+        return;
+    }
+//    //客户端接收使用阻塞模式 更简单 适合入门
+//    //设置非阻塞
+//    setNonBlockFd( clientfd );
+
+    //设置接收缓冲区大小
+    setRecvBufSize( clientfd );
+    //设置发送缓冲区大小
+    setRecvBufSize( clientfd );
+    //设置 无延迟
+    setNoDelay( clientfd );
+
+    myevent_s * clientEv = new myevent_s(this);
+    clientEv->eventset( clientfd , m_epoll_fd );
+    // 使用EPOLLONESHOT epoll监听不会重复检测 避免多线程并发 使得同一个套接字接收是排队的
+    clientEv->eventadd(  EPOLLIN/*|EPOLLET*/|EPOLLONESHOT );
+
+    //m_mapSockfdToEvent[clientfd] = clientEv;
+    m_mapSockfdToEvent.insert(clientfd , clientEv);
+
+    printf("new connect [%s:%d][time:%ld] \n",
+           inet_ntoa(caddr.sin_addr), ntohs(caddr.sin_port), time(NULL) );
+    return;
+}
+
+
+
+
+void Block_Epoll_Net::recv_event( myevent_s *ev)
+{
+    //接收事件采用线程池 多线程处理, 由于使用EPOLLONESHOT , 避免同一套机字的线程并发问题
+     m_threadpool->Producer_add(  recv_task , (void*) ev );
+}
+
+void* Block_Epoll_Net::recv_task(void* arg)
+{
+    myevent_s * ev = (myevent_s*)arg;
+    //利用全局指针 方便操作
+    Block_Epoll_Net * pthis = ev->pNet;
+
+    //接收和处理分离
+    int nRelReadNum = 0;
+    int nPackSize = 0;
+    char *pSzBuf = NULL;
+    do
+    {
+        nRelReadNum = read(ev->fd,&nPackSize,sizeof(nPackSize) );
+        if(nRelReadNum <= 0)
+            break;
+
+        pSzBuf = new char[nPackSize];
+        int nOffSet = 0;
+        nRelReadNum = 0;
+        //接收包的数据
+        while(nPackSize)
+        {
+            nRelReadNum = recv(ev->fd,pSzBuf+nOffSet,nPackSize,0);
+            if(nRelReadNum <= 0)
+                break;
+
+            nOffSet += nRelReadNum;
+            nPackSize -= nRelReadNum;
+        }
+        //接收和处理分离 跑线程池里其他线程处理 , 避免处理影响接收
+        DataBuffer * buffer = new DataBuffer(ev->pNet , ev->fd , pSzBuf , nOffSet );
+        pthis->m_threadpool->Producer_add(  Buffer_Deal , (void*) buffer );
+
+        // 这次接收完 要重新注册事件  此时 EPOLL MODE -> EPOLLIN|EPOLLONESHOT 没有修改, 使用重复值
+        ev->eventadd(  ev->events );
+
+        return 0;
+
+    }while(0);
+
+// 借助 do..while 在最后统一处理错误  避免使用goto语句
+    ev->eventdel();
+    close(ev->fd);
+    //回收event结构
+    //pthis->m_mapSockfdToEvent.erase( ev->fd );
+    pthis->m_mapSockfdToEvent.erase( ev->fd );
+    delete ev;
+    return NULL;
+
+}
+
+void * Block_Epoll_Net::Buffer_Deal( void * arg )
+{
+    DataBuffer * buffer = (DataBuffer *)arg;
+    if( !buffer ) return NULL;
+
+    buffer->pNet->m_recv_callback(buffer->sockfd,buffer->buf,buffer->nlen);
+
+ //   printf("pszbuf = %p \n",buffer->buf);
+    if(buffer->buf != NULL)
+    {
+        delete [] buffer->buf;
+        buffer->buf = NULL;
+    }
+    delete buffer;
+    return 0;
+}
+
+void Block_Epoll_Net::epollout_event( myevent_s *ev )
+{
+    // epoll LT模式 阻塞模式 发送阻塞 , 不用监听EPOLLOUT事件
+}
+
+
+
+int Block_Epoll_Net::SendData(int fd, char *szbuf, int nlen)
+{
+    // 发送不可分割 避免多线程并发
+    // 先包大小, 再数据包 , 一次放入缓冲区
+
+    /*
+     +--------------+------------------+---------------------+
+     |<-- 4bytes -->|<-- 4bytes协议头 ->|<--  协议其他内容    ->|
+     +--------------+------------------+---------------------+
+     |<- packsize ->|<------------ 数据包 struct ------------>|
+     * */
+
+    int nPackSize = nlen + 4;
+    vector<char> vecbuf( nPackSize , 0);
+    //vecbuf.resize( nPackSize );
+
+    char* buf = &* vecbuf.begin();
+    char* tmp = buf;
+    *(int*)tmp = nlen;//按四个字节int写入
+    tmp += sizeof(int );
+    memcpy( tmp , szbuf , nlen );
+
+    int res = send( fd,(const char *)buf, nPackSize ,0);
+
+    return res;
+}
+
+void Block_Epoll_Net::setNonBlockFd(int fd)
+{
+    int flags = 0;
+    flags = fcntl(fd, F_GETFL, 0);
+    int ret = fcntl(fd, F_SETFL, flags|O_NONBLOCK);
+    if( ret == -1)
+        perror("setNonBlockFd fail:");
+}
+
+void Block_Epoll_Net::setRecvBufSize( int fd)
+{
+    //接收缓冲区
+    int nRecvBuf = 256*1024;//设置为 256 K
+    setsockopt(fd,SOL_SOCKET,SO_RCVBUF,(const char*)&nRecvBuf,sizeof(int));
+}
+
+void Block_Epoll_Net::setSendBufSize( int fd)
+{
+    //发送缓冲区
+    int nSendBuf=128*1024;//设置为 128 K
+    setsockopt(fd,SOL_SOCKET,SO_SNDBUF,(const char*)&nSendBuf,sizeof(int));
+}
+
+#include<netinet/tcp.h>
+void Block_Epoll_Net::setNoDelay( int fd)
+{
+    //nodelay
+    int value = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY ,(char *)&value, sizeof(int));
+}
+clogic.cpp:
+﻿#include "clogic.h"
+
+void CLogic::setNetPackMap()
+{
+    NetPackMap(_DEF_PACK_REGISTER_RQ)    = &CLogic::RegisterRq;
+    NetPackMap(_DEF_PACK_LOGIN_RQ)       = &CLogic::LoginRq;
+    NetPackMap(_DEF_PACK_UPLOAD_FILE_RQ)   = &CLogic::UploadFileRq;
+    NetPackMap(_DEF_PACK_FILE_CONTENT_RQ)   = &CLogic::FileContentRq;
+    NetPackMap(_DEF_PACK_GET_FILE_INFO_RQ)   = &CLogic::GetFileInfoRq;
+    NetPackMap(_DEF_PACK_DOWNLOAD_FILE_RQ)   = &CLogic::DownloadFileRq;
+    NetPackMap(_DEF_PACK_FILE_HEADER_RS)   = &CLogic::FileHeaderRs;
+    NetPackMap(_DEF_PACK_FILE_CONTENT_RS)   = &CLogic::FileContentRs;
+    NetPackMap(_DEF_PACK_ADD_FOLDER_RQ)   = &CLogic::AddFolderRq;
+    NetPackMap(_DEF_PACK_SHARE_FILE_RQ)   = &CLogic::ShareFileRq;
+    NetPackMap(_DEF_PACK_MY_SHARE_RQ)   = &CLogic::MyShareRq;
+    NetPackMap(_DEF_PACK_GET_SHARE_RQ)   = &CLogic::GetShareRq;
+    NetPackMap(_DEF_PACK_DOWNLOAD_FOLDER_RQ)   = &CLogic::DownloadFolderRq;
+    NetPackMap(_DEF_PACK_DELETE_FILE_RQ)   = &CLogic::DeleteFileRq;
+}
+
+#define _DEF_COUT_FUNC_    cout << "clientfd:"<< clientfd << __func__ << endl;
+
+#define DEF_PATH "/home/colin/NetDisk/"
+//注册
+void CLogic::RegisterRq(sock_fd clientfd,char* szbuf,int nlen)
+{
+    //cout << "clientfd:"<< clientfd << __func__ << endl;
+    _DEF_COUT_FUNC_
+   
+    //拆包 tel password name
+    STRU_REGISTER_RQ * rq = (STRU_REGISTER_RQ*)szbuf;
+    STRU_REGISTER_RS rs;
+    // 根据tel 查看手机号是否存在
+    char sqlstr[1000] = "";
+    sprintf(sqlstr,"select u_tel from t_user where u_tel = '%s';",rq->tel);
+    list<string> lstRes;
+    bool res = m_sql->SelectMysql(sqlstr,1,lstRes);
+    if(!res)
+        std::cout<<"select fail:"<<sqlstr<<std::endl;
+
+    if(lstRes.size()!=0){
+        //存在 返回
+         rs.result = tel_is_exist;
+    }else{
+        //不存在 查看 查看昵称是否存在
+        sprintf(sqlstr,"select u_tel from t_user where u_name = '%s';",rq->name);
+        list<string> lstRes;
+        bool res = m_sql->SelectMysql(sqlstr,1,lstRes);
+        if(!res)
+            std::cout<<"select fail:"<<sqlstr<<std::endl;
+        if(lstRes.size()!=0){
+            //存在 返回
+            rs.result = name_is_exist;
+        }else{
+            //不存在
+            rs.result = register_success;
+            // 注册成功，写入信息
+            sprintf(sqlstr,"insert into t_user(u_tel,u_password,u_name)"
+                          " values ('%s','%s','%s');",rq->tel,rq->password,rq->name);
+            m_sql->UpdataMysql(sqlstr);
+
+            //取出某人的id
+            sprintf(sqlstr,"select u_id from t_user "
+                    "where u_tel = '%s' and u_password ='%s';",rq->tel,rq->password);
+            lstRes.clear();
+            bool res = m_sql->SelectMysql(sqlstr,1,lstRes);
+            if(!res)
+                std::cout<<"select fail:"<<sqlstr<<std::endl;
+            if(lstRes.size()!=0){
+                int id = stoi(lstRes.front());
+                lstRes.pop_front();
+
+                //网盘：创建该人对应的目录 id 命名
+                //默认路径 DEF_PATH  /home/colin/NetDisk/
+                char pathbuf[_MAX_PATH] = "";
+                sprintf(pathbuf,"%s%d/",DEF_PATH,id);
+
+                //创建路径
+                umask(0); //设置权限掩码
+                mkdir(pathbuf,0777);//创建目录，并设置权限0777
+            }
+        }
+    }
+    SendData(clientfd,(char*)&rs,sizeof(rs));
+}
+
+//登录
+void CLogic::LoginRq(sock_fd clientfd ,char* szbuf,int nlen)
+{
+//    cout << "clientfd:"<< clientfd << __func__ << endl;
+    _DEF_COUT_FUNC_
+
+    //拆包 tel password name
+    STRU_LOGIN_RQ * rq = (STRU_LOGIN_RQ*)szbuf;
+    STRU_LOGIN_RS rs;
+    //根据tel 查id password，name
+    char sqlstr[1000] = "";
+    sprintf(sqlstr,"select u_id,u_password,u_name from t_user where u_tel = '%s';",rq->tel);
+    list<string> lstRes;
+    bool res = m_sql->SelectMysql(sqlstr,3,lstRes);
+    if(!res)
+        std::cout<<"select fail:"<<sqlstr<<std::endl;
+    if(lstRes.size()==0){
+        //没有
+        rs.result = tel_not_exist;
+    }else{
+        //有
+        //读数据
+        int id = stoi(lstRes.front());
+        lstRes.pop_front();
+        string strPassword = lstRes.front();
+        lstRes.pop_front();
+        string strName = lstRes.front();
+        lstRes.pop_front();
+
+        //密码是否一致
+        if(strcmp(strPassword.c_str(),rq->password) !=0){
+            //不一致 返回
+            rs.result = password_error;
+        }else{
+            //一致
+            rs.result = login_success;
+
+            rs.userid = id;
+            strcpy(rs.name,strName.c_str());
+
+            //用户身份
+            //需要创建用户身份结构
+
+            //首先看是否已经在map中，如果不在，直接创建
+            UserInfo * info = nullptr;
+            if(!m_mapIDUserInfo.find(id,info)){
+                info = new UserInfo;
+            }else{
+                //如果存在，考虑让其下线
+            }
+            //赋值
+            info->name = strName;
+            info->clientfd = clientfd;
+            info->userid = id;
+            //写入map
+            m_mapIDUserInfo.insert(id,info);
+        }
+    }
+    SendData( clientfd , (char*)&rs , sizeof rs );
+}
+
+//上传文件请求
+void CLogic::UploadFileRq(sock_fd clientfd, char *szbuf, int nlen)
+{
+    _DEF_COUT_FUNC_;
+    //拆包
+    STRU_UPLOAD_FILE_RQ * rq = (STRU_UPLOAD_FILE_RQ *)szbuf;
+    //查看是否秒传 todo
+    {
+        //判断这个文件是否已经上传过
+        //根据 md5  state = 1 查数据库 得到id
+        //如果 state是0 怎么处理？ 客户端 给拒绝 或者挂起这个请求 )
+        char sqlbuf[ 1000] ="";
+        sprintf( sqlbuf , "select f_id from t_file where f_MD5 = '%s' and f_state = 1;", rq->md5 );
+        list<string> lstRes;
+        bool res = m_sql->SelectMysql( sqlbuf , 1 , lstRes );
+        if( !res ){
+            cout << "select fail:"<<sqlbuf <<endl; return;
+        }
+        if( lstRes.size() > 0 ){//已上传 查到了
+            int fileid = stoi( lstRes.front() ); lstRes.pop_front();
+
+            //写入用户文件关系 由于有触发器 文件引用计数自动+1
+            sprintf( sqlbuf , "insert into t_user_file ( u_id , f_id , f_dir , f_name , f_uploadtime ) values( %d , %d , '%s' , '%s' , '%s' );", rq->userid , fileid , rq->dir , rq->fileName , rq->time );
+
+            res = m_sql->UpdataMysql( sqlbuf );
+            if( !res ){
+                printf( "update fail:%s\n" , sqlbuf );
+            }
+            //写回复包 客户端收到之后 就更新列表
+            STRU_QUICK_UPLOAD_RS rs;
+            rs.result = 1;
+            rs.timestamp = rq->timestamp;
+            rs.userid = rq->userid;
+            //发送
+            SendData( clientfd , (char*)&rs ,sizeof(rs));
+            //返回
+            return;
+        }
+    }
+    //不是秒传
+    //文件信息创建，打开文件
+    FileInfo * info = new FileInfo;
+    char strpath[1000] = "";
+    sprintf(strpath,"%s%d%s%s",DEF_PATH,rq->userid,rq->dir,rq->md5);
+    //DEF_PATH+ userid +dir + name-md5
+    info->absolutePath = strpath; //通过这个写数据库 打开文件 文件名字 md5
+    info->dir = rq->dir;
+    info->fid;
+    info->md5 = rq->md5;
+    info->name = rq->fileName;
+    info->size = rq->size;
+    info->time = rq->time;
+    info->type = rq->type;
+    //使用linux 文件io操作
+    info->fileFd = open(strpath,O_CREAT |O_WRONLY |O_TRUNC, 00777);
+    if(info->fileFd <0){
+        std::cout<<"file open fail"<<std::endl;
+        return;
+    }
+    //map存储文件信息
+    int64_t user_time = rq->userid * getNumber() + rq->timestamp;
+    m_mapTimestampToFileInfo.insert(user_time,info);
+
+    //数据库记录
+        //插入文件信息（引用计数 0 ，状态 0 -> 上传结束后改为1）
+        char sqlbuf[1000] = "";
+        sprintf(sqlbuf,"insert into t_file ( f_size,f_path ,f_MD5 ,f_count ,f_state ,f_type ) "
+                       "values (%d, '%s','%s', 0,0,'file');",rq->size,strpath,rq->md5);
+        bool res = m_sql->UpdataMysql(sqlbuf);
+        if(!res){
+            printf("update fail:%s\n",sqlbuf);
+        }
+        //查文件id
+        sprintf(sqlbuf,"select f_id from t_file where f_path = '%s' and f_MD5 = '%s'",strpath,rq->md5);
+        list<string>lstRes;
+        res = m_sql->SelectMysql(sqlbuf,1,lstRes);
+        if(!res){
+            printf("select fail:%s\n",sqlbuf);
+        }
+        if(lstRes.size()>0){
+            info->fid = stoi(lstRes.front());
+        }
+        lstRes.clear();
+        //插入用户文件关系（由于触发器 引用计数->1）
+        sprintf(sqlbuf,"insert into t_user_file ( u_id , f_id , f_dir , f_name , f_uploadtime )"
+                "values( %d , %d , '%s' , '%s' , '%s' );",rq->userid,info->fid,
+                rq->dir,rq->fileName,rq->time);
+        res = m_sql->UpdataMysql(sqlbuf);
+        if(!res){
+            printf("update fail:%s\n",sqlbuf);
+        }
+    //写回复包
+    STRU_UPLOAD_FILE_RS rs;
+    rs.fileid = info->fid;
+    rs.result = 1;
+    rs.timestamp = rq->timestamp;
+    rs.userid = rq->userid;
+
+    SendData(clientfd,(char*)&rs,sizeof(rs));
+}
+
+//文件块请求
+void CLogic::FileContentRq(sock_fd clientfd, char *szbuf, int nlen)
+{
+    _DEF_COUT_FUNC_
+    //拆包
+    STRU_FILE_CONTENT_RQ* rq = (STRU_FILE_CONTENT_RQ*)szbuf;
+
+    //获取文件信息
+    int64_t user_time = rq->userid * getNumber() + rq->timestamp;
+    FileInfo * info = nullptr;
+    if( !m_mapTimestampToFileInfo.find( user_time , info ) ){
+          cout<< "file not found" <<endl;
+          return;
+     }
+     STRU_FILE_CONTENT_RS rs;
+     //写入
+     int len = write (info->fileFd , rq->content , rq->len );
+     if ( len != rq->len ){
+         //失败 跳回到读取之前
+         rs.result = 0;
+         lseek ( info->fileFd , -1*len , SEEK_CUR );
+     } else {
+         //成功 pos更新位置
+         rs.result =1 ;
+         info->pos += len;
+         //看是否到达末尾
+         if ( info->pos >= info->size){
+            //是 关闭文件
+            close(info->fileFd);
+            //回收map节点
+            m_mapTimestampToFileInfo.erase(user_time);
+            delete info;
+            info = nullptr;
+            //更新数据库 把文件信息的状态更新为1,表示已完成
+            char sqlbuf[1000] = "";
+            sprintf(sqlbuf,"update t_file set f_state = 1 where f_id = %d;",rq->fileid);
+            bool res = m_sql->UpdataMysql(sqlbuf);
+            if(!res){
+                cout<<"update fail:"<<sqlbuf<<endl;
+            }
+         }
+     }
+     //返回结果
+     rs.fileid = rq->fileid;
+     rs.len = rq->len;
+     rs.timestamp = rq->timestamp;
+     rs.userid = rq->userid;
+     SendData(clientfd,(char*)&rs,sizeof(rs));
+}
+
+void CLogic::GetFileInfoRq(sock_fd clientfd, char *szbuf, int nlen)
+{
+    _DEF_COUT_FUNC_
+    //拆包
+    STRU_GET_FILE_INFO_RQ * rq = (STRU_GET_FILE_INFO_RQ *)szbuf;
+
+    //根据 id dir 查表(视图) 获取文件信息
+
+    char sqlbuf[1000] = "";
+    sprintf( sqlbuf , "select f_id , f_name , f_size , f_uploadtime , f_type from      user_file_info where u_id = %d and f_dir = '%s' and f_state = 1;" , rq->userid , rq->dir );
+    list<string> lstRes;
+    bool res = m_sql->SelectMysql( sqlbuf , 5 , lstRes );
+    if(!res ){
+        cout << "select fail:"<<sqlbuf<<endl;
+        return;
+    }
+    if( lstRes.size() == 0 ) return;
+    int count = lstRes.size() / 5;
+
+    //写回复包
+    int packlen = sizeof(STRU_GET_FILE_INFO_RS) + count * sizeof(STRU_FILE_INFO);
+    STRU_GET_FILE_INFO_RS * rs = (STRU_GET_FILE_INFO_RS *)malloc(packlen);
+
+    rs->init();
+    rs->count = count;
+    strcpy( rs->dir , rq->dir );
+
+    for(int i = 0;i< count;++i){
+        int f_id = stoi( lstRes.front() ); lstRes.pop_front();
+        string name = lstRes.front() ; lstRes.pop_front();
+        int f_size = stoi( lstRes.front() ); lstRes.pop_front();
+        string time = lstRes.front() ; lstRes.pop_front();
+        string f_type = lstRes.front() ; lstRes.pop_front();
+
+        rs->fileInfo[i].fileid = f_id;
+        strcpy( rs->fileInfo[i].fileType , f_type.c_str() ) ;
+        strcpy( rs->fileInfo[i].name , name.c_str() );
+        strcpy( rs->fileInfo[i].time , time.c_str() );
+        rs->fileInfo[i].size = f_size;
+    }
+
+    //发送
+    SendData(clientfd,(char*)rs,packlen);
+    //回收
+    free(rs);
+}
+
+//下载文件请求
+void CLogic::DownloadFileRq(sock_fd clientfd, char *szbuf, int nlen)
+{
+    _DEF_COUT_FUNC_;
+    //拆包
+    STRU_DOWNLOAD_FILE_RQ * rq = (STRU_DOWNLOAD_FILE_RQ *)szbuf;
+
+    //查数据库 查什么? f_name , f_path , f_MD5 , f_size
+    char sqlbuf[1000] = "";
+    sprintf( sqlbuf ,"select f_name , f_path , f_MD5 , f_size from user_file_info where u_id = %d and f_dir = '%s' and f_id = %d", rq->userid , rq->dir , rq->fileid );
+    list<string> lstRes;
+    bool res = m_sql->SelectMysql( sqlbuf , 4 , lstRes );
+    if( !res ){
+        cout << "select fail:"<< sqlbuf << endl;
+        return;
+    }
+    //如果没有 返回
+    if( lstRes.size() == 0 ) return;
+
+    string strName = lstRes.front(); lstRes.pop_front();
+    string strPath = lstRes.front(); lstRes.pop_front();
+    string strMD5 = lstRes.front(); lstRes.pop_front();
+    int size = stoi(lstRes.front() ); lstRes.pop_front();
+
+    //有 写文件信息
+    FileInfo * info = new FileInfo;
+    info->absolutePath = strPath;
+    info->dir = rq->dir;
+    info->fid = rq->fileid;
+
+    info->md5 = strMD5;
+    info->name = strName;
+    info->size = size ;
+    info->type = "file";
+
+    info->fileFd = open( info->absolutePath.c_str() , O_RDONLY );
+    if( info->fileFd <= 0 ){
+        cout << "file open fail" <<endl;
+        return;
+    }
+
+    //key求出来
+    int64_t user_time = rq->userid* getNumber() + rq->timestamp;
+    //存到map里面
+    m_mapTimestampToFileInfo.insert( user_time , info);
+
+    //发送文件头请求
+    STRU_FILE_HEADER_RQ headrq; 
+    strcpy( headrq.dir , rq->dir ) ;
+    headrq.fileid = rq->fileid ;
+    strcpy( headrq.fileName , info->name.c_str() ) ;
+    strcpy( headrq.md5, info->md5.c_str() ) ;
+    strcpy( headrq.fileType , "file");
+    headrq.size = info->size;
+    headrq.timestamp = rq->timestamp ;
+
+    SendData( clientfd , (char*)&headrq , sizeof(headrq) );
+}
+
+void CLogic::DownloadFolderRq(sock_fd clientfd, char *szbuf, int nlen)
+{
+    _DEF_COUT_FUNC_;
+    //拆包
+    STRU_DOWNLOAD_FOLDER_RQ * rq = (STRU_DOWNLOAD_FOLDER_RQ*)szbuf;
+    //查数据库表，拿到信息，查的属性：
+    //f_id , f_name , f_path , f_MD5 , f_size , f_dir , f_type
+    char sqlbuf[1000] = "";
+    sprintf( sqlbuf ,"select f_type ,f_id , f_name , f_path , f_MD5 , f_size ,f_dir from user_file_info where u_id = %d and f_dir = '%s' and f_id = %d;" , rq->userid , rq->dir , rq->fileid );
+    list<string> lstRes;
+    bool res = m_sql->SelectMysql( sqlbuf , 7 , lstRes);
+    if( !res ){
+       cout << "select fail:"<<sqlbuf <<endl;
+       return;
+    }
+    if(lstRes.size() == 0) return;
+    string type = lstRes.front(); lstRes.pop_front();
+    int timestamp = rq->timestamp;
+    //下载文件夹
+    DownloadFolder(rq->userid,rq->timestamp,clientfd,lstRes);
+}
+void CLogic::DownloadFolder(int userid, int& timestamp, sock_fd clientfd,list<string>&lstRes)
+{
+    //顺序一致
+    int fileid = stoi(lstRes.front() ); lstRes.pop_front();
+    string strName = lstRes.front(); lstRes.pop_front();
+    string strPath = lstRes.front(); lstRes.pop_front();
+    string strMD5 = lstRes.front(); lstRes.pop_front();
+    int size = stoi(lstRes.front() ); lstRes.pop_front();
+    string dir = lstRes.front(); lstRes.pop_front();
+    //string type = lstRes.front(); lstRes.pop_front();
+    //发送创建文件夹请求
+    STRU_FOLDER_HEADER_RQ rq;
+    rq.timestamp = ++timestamp;
+    strcpy(rq.dir,dir.c_str());
+    rq.fileid = fileid;
+    strcpy(rq.fileName,strName.c_str());
+    SendData(clientfd,(char*)&rq,sizeof(rq));
+    //拼接路径
+    string newdir = dir + strName + "/";
+    //查询 newdir userid 所有文件信息（包含type）
+    char sqlbuf[1000] = "";
+    sprintf( sqlbuf , "select f_type ,f_id , f_name , f_path , f_MD5 , f_size ,f_dir from user_file_info where u_id = %d and f_dir = '%s' ;" ,userid , newdir.c_str() );
+    list<string> newlstRes;
+    bool res = m_sql->SelectMysql( sqlbuf , 7 , newlstRes);
+    if( !res ){
+       cout << "select fail:"<<sqlbuf <<endl;
+       return;
+    }
+    while(newlstRes.size() != 0){
+        string type = newlstRes.front(); newlstRes.pop_front();
+        if(type == "file"){
+            //如果是文件，下载文件流程
+            DownloadFile(userid, timestamp, clientfd, newlstRes);
+        }else{
+            //如果是文件夹，递归
+            DownloadFolder(userid, timestamp, clientfd, newlstRes);
+        }
+    }
+}
+void CLogic::DownloadFile(int userid,int& timestamp,sock_fd clientfd,list<string>&lstRes){
+    int fileid = stoi(lstRes.front() ); lstRes.pop_front();
+    string strName = lstRes.front(); lstRes.pop_front();
+    string strPath = lstRes.front(); lstRes.pop_front();
+    string strMD5 = lstRes.front(); lstRes.pop_front();
+    int size = stoi(lstRes.front() ); lstRes.pop_front();
+    string dir = lstRes.front(); lstRes.pop_front();
+    string type = lstRes.front(); lstRes.pop_front();
+//  fileid  dir  timestamp  clientfd
+    //有 写文件信息
+    FileInfo * info = new FileInfo;
+    info->absolutePath = strPath;
+    info->dir = dir;
+    info->fid = fileid;
+
+    info->md5 = strMD5;
+    info->name = strName;
+    info->size = size ;
+    info->type = "file";
+
+    info->fileFd = open( info->absolutePath.c_str() , O_RDONLY );
+    if( info->fileFd <= 0 ){
+        cout << "file open fail" <<endl;
+        return;
+    }
+
+    //key求出来
+    int64_t user_time = userid* getNumber() + (++timestamp);
+    //存到map里面
+    m_mapTimestampToFileInfo.insert( user_time , info);
+
+    //发送文件头请求
+    STRU_FILE_HEADER_RQ headrq;
+    strcpy( headrq.dir , dir.c_str() );
+    headrq.fileid = fileid ;
+    strcpy( headrq.fileName , info->name.c_str() ) ;
+    strcpy( headrq.md5, info->md5.c_str() ) ;
+    strcpy( headrq.fileType , "file");
+    headrq.size = info->size;
+    headrq.timestamp = timestamp ;
+
+    SendData( clientfd , (char*)&headrq , sizeof(headrq) );
+}
+
+void CLogic::DeleteFileRq(sock_fd clientfd, char *szbuf, int nlen)
+{
+    //拆包
+    STRU_DELETE_FILE_RQ * rq = (STRU_DELETE_FILE_RQ *)szbuf;
+    //id列表
+    for(int i = 0;i< rq->fileCount; ++i){
+        int fileid = rq->fileidArray[i];
+        //删除每一项
+        DeleteOneItem(rq->userid,fileid,rq->dir);
+    }
+    //写回复
+    STRU_DELETE_FILE_RS rs;
+    rs.result = 1;
+    strcpy(rs.dir,rq->dir);
+    SendData(clientfd,(char*)&rs,sizeof(rs));
+}
+void CLogic::DeleteOneItem(int userid,int fileid,string dir){
+    //删除文件需要 u_id f_dir f_id
+    //需要知道到底是什么类型  type  name  path
+    //再次查询 id 看能不能找到数据库记录 ，如果不能 ，删除本地文件
+    char sqlbuf[1000] = "";
+    sprintf( sqlbuf , "select f_type,f_name,f_path from user_file_info where u_id = %d and f_id = %d and f_dir = '%s';" ,userid, fileid,dir.c_str() );
+    list<string> lst;
+    bool res = m_sql->SelectMysql( sqlbuf,3,lst);
+    if(!res)
+    {
+        cout << "SelectMysql fail:"<<sqlbuf <<endl;return;
+    }
+    if(lst.size() == 0) return;
+    string type = lst.front();lst.pop_front();
+    string name = lst.front();lst.pop_front();
+    string path = lst.front();lst.pop_front();
+    if( type == "file" ){
+        DeleteFile( userid , fileid , dir , path );
+    }else{
+        DeleteFolder( userid , fileid , dir , name );
+    }
+}
+void CLogic::DeleteFile( int userid , int fileid , string dir , string path )
+{
+    //删除用户文件对应的关系
+    char sqlbuf[1000] = "";
+    sprintf( sqlbuf , "delete from t_user_file where u_id = %d and f_id = %d and f_dir = '%s';" , userid , fileid , dir.c_str() );
+    bool res = m_sql->UpdataMysql( sqlbuf);
+    if(!res)
+    {
+        cout << "delete fail:"<<sqlbuf <<endl;return;
+    }
+    //再次查询 id 看能不能找到数据库记录 ，如果不能 ，删除本地文件
+    sprintf( sqlbuf , "select f_id from t_file where f_id = %d" , fileid );
+    list<string> lst;
+    res = m_sql->SelectMysql( sqlbuf,1,lst);
+    if(!res)
+    {
+        cout << "SelectMysql fail:"<<sqlbuf <<endl;return;
+    }
+    if(lst.size() == 0){
+        unlink(path.c_str());  //文件io 删除文件
+    }
+}
+void CLogic::DeleteFolder( int userid , int fileid , string dir , string name )
+{
+    //删除用户文件对应的关系 u_id f_dir f_id
+    char sqlbuf[1000] = "";
+    sprintf( sqlbuf , "delete from t_user_file where u_id = %d and f_id = %d and f_dir = '%s';" , userid , fileid , dir.c_str() );
+    bool res = m_sql->UpdataMysql( sqlbuf);
+    if(!res)
+    {
+        cout << "delete fail:"<<sqlbuf <<endl;return;
+    }
+    //拼接新路径
+    std::string newdir = dir + name + "/";
+    //查表 根据新路径查表 得到列表 f_id f_type name path
+    sprintf( sqlbuf , "select f_type,f_id,f_name,f_path from user_file_info where u_id = %d  and f_dir = '%s';" ,userid,newdir.c_str() );
+    list<string> lst;
+    res = m_sql->SelectMysql( sqlbuf,4,lst);
+    if(!res)
+    {
+        cout << "SelectMysql fail:"<<sqlbuf <<endl;return;
+    }
+    while( lst.size() != 0 )
+    {
+        //循环
+        string type = lst.front(); lst.pop_front();
+        int fileid = stoi( lst.front() ); lst.pop_front();
+        string name = lst.front(); lst.pop_front();
+        string path = lst.front(); lst.pop_front();
+        if(type == "file"){
+            //如果是文件
+            DeleteFile( userid ,  fileid , newdir ,  path );
+        }else{
+            //如果是文件夹
+            DeleteFolder( userid ,  fileid , newdir ,  name);
+        }
+    }
+}
+
+//文件头回复
+void CLogic::FileHeaderRs(sock_fd clientfd, char *szbuf, int nlen)
+{
+    _DEF_COUT_FUNC_;
+    //拆包
+    STRU_FILE_HEADER_RS* rs = (STRU_FILE_HEADER_RS*)szbuf;
+
+    //拿到文件信息
+    int64_t user_time = rs->userid*getNumber()+ rs->timestamp;
+    FileInfo* info = nullptr;
+    if( !m_mapTimestampToFileInfo.find( user_time , info )) return;
+
+    //发文件内容请求
+    STRU_FILE_CONTENT_RQ rq;
+    //读文件
+    rq.len = read( info->fileFd , rq.content , _DEF_BUFFER );
+    if( rq.len < 0 ){
+        perror( "read file error:");
+        return;
+    }
+    rq.fileid = rs->fileid ;
+    rq.timestamp = rs->timestamp;
+    rq.userid = rs->userid ;
+
+    SendData( clientfd , (char*)&rq , sizeof(rq) );
+}
+
+//文件内容回复
+void CLogic::FileContentRs(sock_fd clientfd, char *szbuf, int nlen)
+{
+    _DEF_COUT_FUNC_;
+    //拆包
+    STRU_FILE_CONTENT_RS * rs = (STRU_FILE_CONTENT_RS *)szbuf;
+
+    //文件信息结构
+    int64_t user_time = rs->userid * getNumber() + rs->timestamp;
+    FileInfo* info = nullptr;
+    if( !m_mapTimestampToFileInfo.find( user_time , info )) return;
+    //判断是否成功
+    if( rs->result != 1 ){
+        //不成功 跳回去
+        lseek( info->fileFd , -1*(rs->len) , SEEK_CUR );
+    }else{
+        //成功  pos +=len
+        info->pos += rs->len;
+        //判断是否结束
+        if( info->pos >= info->size ){
+            //是 关闭文件 回收 退出
+            close( info->fileFd );
+            m_mapTimestampToFileInfo.erase( user_time);
+            delete info;
+            info = nullptr;
+            return;
+            }
+     }
+    //写文件内容请求
+    STRU_FILE_CONTENT_RQ rq;
+    //读文件
+    rq.len = read( info->fileFd , rq.content , _DEF_BUFFER );
+    if( rq.len == 0 ) return;
+    if( rq.len < 0 ){
+        perror( "read fail");
+        return;
+    }
+    rq.fileid = rs->fileid;
+    rq.timestamp = rs->timestamp;
+    rq.userid = rs->userid;
+
+    //发送
+    SendData(clientfd,(char*)&rq,sizeof(rq));
+}
+
+//新建文件夹请求
+void CLogic::AddFolderRq(sock_fd clientfd, char *szbuf, int nlen)
+{
+    _DEF_COUT_FUNC_;
+    STRU_ADD_FOLDER_RQ * rq = (STRU_ADD_FOLDER_RQ *)szbuf;
+
+    //数据库写表 插入文件信息
+    //t_file  f_size , f_path , f_count , f_MD5 , f_state , f_type
+    char pathbuf[1000] ="";
+    sprintf(pathbuf , "%s%d%s%s", DEF_PATH , rq->userid , rq->dir , rq->fileName );
+    ///root/id/dir/name
+
+    char sqlbuf[1000] ="";
+    sprintf( sqlbuf , "insert into t_file ( f_size , f_path , f_count , f_MD5 , f_state , f_type ) values ( 0 , '%s', 0, '?' , 1 , 'folder');", pathbuf );
+    bool res = m_sql->UpdataMysql( sqlbuf );
+    if(!res ){
+        cout << "update fail:"<<sqlbuf <<endl;
+        return;
+    }
+
+    //查询 id
+    sprintf(sqlbuf,"select f_id from t_file where f_path = '%s';",pathbuf);
+    list<string>lstRes;
+    res = m_sql->SelectMysql(sqlbuf,1,lstRes);
+    if(!res ){
+        cout << "selectMysql fail:"<<sqlbuf <<endl;
+        return;
+    }
+    if(lstRes.size() == 0) return;
+    int id = stoi(lstRes.front()); lstRes.pop_front();
+
+    //写入用户文件关系 -- 隐藏 触发器引用计数会+1
+    //u_id , f_id ,f_dir ,f_name , f_uploadtime
+    sprintf( sqlbuf , "insert into t_user_file (u_id , f_id ,f_dir ,f_name , f_uploadtime ) values ( %d , %d , '%s' , '%s' , '%s');", rq->userid , id , rq->dir ,rq->fileName , rq->time );
+    res = m_sql->UpdataMysql( sqlbuf );
+    if(!res ){
+        cout << "update fail:"<<sqlbuf <<endl;
+        return;
+    }
+    //创建目录
+    umask(0);
+    mkdir( pathbuf , 0777);
+
+    //写回复
+    STRU_ADD_FOLDER_RS rs;
+    rs.result = 1;
+    rs.timestamp = rq->timestamp;
+    rs.userid = rq->userid;
+    //发送
+    SendData(clientfd,(char*)&rs,sizeof(rs));
+}
+
+void CLogic::ShareFileRq(sock_fd clientfd, char *szbuf, int nlen)
+{
+    _DEF_COUT_FUNC_;
+    //拆包
+    STRU_SHARE_FILE_RQ *rq = (STRU_SHARE_FILE_RQ*)szbuf;
+    //随机生成分享链接
+    //分享码规则 9位分享码
+    int link = 0;
+    do{
+        link = 1 + random()%9; //1-9
+        link *= 1000000000;
+        link += random()%1000000000;
+        //去重 查链接是否已经存在
+        char sqlbuf[1000] = "";
+        sprintf(sqlbuf,"select s_link from t_user_file where s_link = %d;",link);
+        list<string>lstRes;
+        bool res = m_sql->SelectMysql(sqlbuf,1,lstRes);
+        if(!res){
+            cout<<"select fail"<<sqlbuf<<endl;
+        }
+        if(lstRes.size()>0){
+            link = 0;
+        }
+    }while(link == 0);
+
+    //遍历所有文件，将其分享链接设置
+    int itemCount = rq->itemCount;
+    for(int i =0;i<itemCount;++i){
+        ShareItem(rq->userid,rq->fileidArray[i],rq->dir,rq->shareTime,link);
+    }
+    //写回复
+    STRU_SHARE_FILE_RS rs;
+    rs.result = 1;
+    SendData(clientfd,(char*)&rs,sizeof(rs));
+}
+
+//获取个人分享的所有文件信息
+void CLogic::MyShareRq(sock_fd clientfd, char *szbuf, int nlen)
+{
+    //拆包
+    STRU_MY_SHARE_RQ * rq = (STRU_MY_SHARE_RQ * )szbuf;
+    //rq->userid;
+    //根据id 查询 获得分享文件列表
+    //查的内容 f_name f_size s_linkTime s_link
+    char sqlbuf[1000] = "";
+    sprintf( sqlbuf , "select f_name ,f_size, s_linkTime ,s_link from user_file_info where u_id = %d and s_link is not null  and s_linkTime is not null;" , rq->userid );
+    list<string> lst;
+    bool res = m_sql->SelectMysql( sqlbuf , 4 , lst );
+    if(!res ){
+        cout << "select fail:"<<sqlbuf << endl; return;
+    }
+    int count = lst.size();
+    if( (count/4 == 0 ) || ( count %4 != 0 ) ) return;
+
+    count /= 4;
+    //写回复
+    int packlen = sizeof( STRU_MY_SHARE_RS ) + count* sizeof( STRU_MY_SHARE_FILE );
+
+    STRU_MY_SHARE_RS *rs = (STRU_MY_SHARE_RS *)malloc(packlen);
+    rs->init();
+    rs->itemCount = count;
+    for( int i = 0 ; i < count ; ++i){
+        string name = lst.front(); lst.pop_front();
+        int size = stoi( lst.front()); lst.pop_front();
+        string time =lst.front(); lst.pop_front();
+        int link = stoi(lst.front()); lst.pop_front();
+
+        strcpy( rs->items[i].name , name.c_str() );
+        rs->items[i].size =size;
+        strcpy( rs->items[i].time , time.c_str() );
+        rs->items[i].shareLink = link;
+    }
+
+    //发送
+    SendData( clientfd , (char*)rs , packlen );
+
+    free(rs);
+}
+
+void CLogic::GetShareRq(sock_fd clientfd, char *szbuf, int nlen)
+{
+    _DEF_COUT_FUNC_;
+    //拆包
+    STRU_GET_SHARE_RQ * rq = (STRU_GET_SHARE_RQ *)szbuf;
+    //根据分享码 查询到一系列文件
+    //查询属性: f_id  f_name f_dir(分享人的) f_type u_id(分享人的)
+    /*select f_id , f_name, f_dir , f_type ,u_id from user_file_info where s_link = 181315416;*/
+    char sqlbuf[1000] ="";
+    sprintf( sqlbuf , "select f_id , f_name, f_dir , f_type ,u_id from user_file_info where s_link = %d;" , rq->shareLink );
+    list<string > lst;
+    bool res = m_sql->SelectMysql( sqlbuf , 5, lst );
+    if(!res ){
+        cout << "select fail :" << sqlbuf <<endl;return;
+    }
+
+    STRU_GET_SHARE_RS rs;
+    if( lst.size() == 0 ){
+        rs.result = 0;
+        SendData( clientfd , (char*)&rs , sizeof(rs));
+        return;
+    }
+    rs.result = 1;
+    if( lst.size() %5 != 0 ) return;
+    //遍历文件列表
+    while( lst.size() != 0 ){
+        int fileid = stoi (lst.front() ); lst.pop_front();
+        string name = lst.front(); lst.pop_front();
+        string fromdir = lst.front(); lst.pop_front();
+        string type = lst.front(); lst.pop_front();
+        int fromuserid = stoi (lst.front() ); lst.pop_front();
+
+        if( type == "file"){
+        //如果是文件
+            //插入信息到 用户文件关系表
+            GetShareByFile(rq->userid,fileid,rq->dir,name,rq->time);
+        }else{
+        //如果是文件夹
+            //插入信息到 用户文件关系表
+            //拼接路径  获取人目录 /->/06/  分享人的目录 /->/06/
+            //根据新路径 在分享人那边查询 文件夹下的文件
+            //遍历列表 --> 递归
+            GetShareByFolder(rq->userid,fileid,rq->dir,name,rq->time,fromuserid,fromdir);
+            }
+        }
+        //写回复包
+        strcpy( rs.dir , rq->dir );
+        //发送
+        SendData( clientfd , (char*)&rs , sizeof(rs) );
+}
+void CLogic::GetShareByFile( int userid, int fileid , string dir , string name , string time )
+{
+    char sqlbuf[1000] = "";
+    sprintf( sqlbuf , "insert into t_user_file ( u_id , f_id , f_dir , f_name , f_uploadtime ) values( %d , %d , '%s' , '%s' , '%s' );", userid , fileid, dir.c_str() , name.c_str() , time.c_str() );
+
+    bool res = m_sql->UpdataMysql( sqlbuf );
+    if( !res ){
+        printf( "update fail:%s\n" , sqlbuf );
+    }
+}
+void CLogic::GetShareByFolder( int userid , int fileid , string dir , string name , string time , int fromuserid , string fromdir )
+{
+    //是文件夹
+    //插入信息到 用户文件关系表
+    GetShareByFile( userid , fileid , dir , name , time );
+    //拼接路径
+    //获取人目录 /->/06/
+    string newdir = dir + name + "/";
+    //分享人的目录 /->/06/
+    string newfromdir = fromdir + name + "/";
+
+    //根据新路径 在分享人那边查询 文件夹下的文件
+    char sqlbuf[1000] ="";
+    sprintf( sqlbuf , "select f_id , f_name , f_type from user_file_info where u_id = %d and f_dir = '%s';", fromuserid , newfromdir.c_str() );
+    list<string > lst;
+    bool res = m_sql->SelectMysql( sqlbuf , 3 , lst );
+    if(!res ){
+        cout << "select fail :" << sqlbuf <<endl;return;
+    }
+    //遍历列表
+    while( lst.size() != 0 ){
+        int fileid = stoi( lst.front()); lst.pop_front();
+        string name = lst.front(); lst.pop_front();
+        string type = lst.front(); lst.pop_front();
+
+        if( type == "file"){
+        //是文件
+            GetShareByFile( userid , fileid , newdir , name , time );
+        }else{
+        //是文件夹 ->递归
+            GetShareByFolder( userid , fileid , newdir , name , time , fromuserid , newfromdir );
+        }
+    }
+}
+
+
+void CLogic::ShareItem(int userid, int fileid, string dir, string time, int link)
+{
+    char sqlbuf[1000] = "";
+    sprintf(sqlbuf,"update t_user_file set s_link = '%d',s_linkTime = '%s' where u_id = %d and f_id = %d and f_dir = '%s';",link,time.c_str(),userid,fileid,dir.c_str());
+    list<string>lstRes;
+    bool res = m_sql->UpdataMysql(sqlbuf);
+    if(!res){
+        cout<<"UpdataMysql fail"<<sqlbuf<<endl;
+        return;
+    }
+}
+Thread_pool.cpp:
+#include <Thread_pool.h>
+#include "packdef.h"
+
+/* 自定义线程池结构体 */
+STRU_POOL_T::STRU_POOL_T(int max, int min, int que_max)
+{
+    //初始化标志
+	this->thread_max = max;  		// 最大线程数
+	this->thread_min = min;  		// 最小线程数
+	this->thread_alive = 0;  		// 存活的线程数(初始为 0)
+	this->thread_busy = 0;   		// 忙碌的线程数(初始为 0)
+	this->thread_shutdown = TRUE;  	// 线程池的关闭状态(初始为 TRUE)
+	this->thread_wait = 0;   		// 需要等待关闭的线程数(初始为 0)
+	this->queue_max = que_max;  	// 任务队列所能容纳的最大任务数
+	this->queue_cur = 0;     		// 当前任务队列中的任务数(初始为 0)
+	this->queue_front = 0;   		// 队列头指针(初始为 0)
+	this->queue_rear = 0;    		// 队列尾指针(初始为 0)
+
+    //初始化互斥锁 条件变量
+    if(pthread_cond_init(&this->not_full,NULL)!=0 ||
+            pthread_cond_init(&this->not_empty,NULL)!=0 ||
+            pthread_mutex_init(&this->lock,NULL)!=0)
+    {
+        err_str("init cond or mutex error:",-1); // 错误处理
+    }
+    //初始化线程数组
+    if((this->tids = (pthread_t*)malloc(sizeof(pthread_t)*max)) == NULL)
+    {
+        err_str("malloc tids error:",-1);// 错误处理
+    }
+    bzero(this->tids,sizeof(pthread_t)*max); // 清空线程数组
+    //初始化任务队列
+    if((this->queue_task = (task_t*)malloc(sizeof(task_t)*que_max))==NULL)
+    {
+        err_str("malloc task queue error:",-1);// 错误处理
+    }
+
+}
+
+
+/* 检查线程是否存活 */
+int thread_pool::if_thread_alive(pthread_t tid)
+{
+    if((pthread_kill(tid,0)) == -1)
+    {
+        if(errno == ESRCH) // 线程不存在
+            return FALSE;
+    }
+
+    return TRUE;
+}
+
+/* 创建线程池 */
+bool thread_pool::Pool_create(int max,int min,int que_max)
+{
+    m_pool = new STRU_POOL_T( max , min , que_max );// 创建线程池对象
+
+    int err = 0;
+    for(int i=0; i< min; i++) // 创建最小数量的工作线程
+    {
+        if((err = pthread_create(&m_pool->tids[i],NULL,  Custom, (void*)m_pool))>0)
+        {
+            printf("create custom error:%s\n",strerror(err));// 错误处理
+            return false;
+        }
+        ++(m_pool->thread_alive);// 存活的线程数加一
+    }
+
+    if((err = pthread_create(&(m_pool->manager_tid),NULL, Manager,(void*)m_pool))>0)// 创建管理线程
+    {
+        printf("create custom error:%s\n",strerror(err));// 错误处理
+        return false;
+    }
+    return true;
+}
+
+
+/* 添加任务 生产者*/
+int thread_pool::Producer_add( void *(*task)(void *arg),void *arg)
+{
+    pthread_mutex_lock(&m_pool->lock);// 上锁
+	// 当前任务队列已满，且线程池未关闭
+    while(m_pool->queue_cur == m_pool->queue_max && m_pool->thread_shutdown  )
+    {
+		// 队列已满，等待有任务被取出
+        pthread_cond_wait(&m_pool->not_full,&m_pool->lock);
+    }
+	// 线程池已关闭
+    if(!m_pool->thread_shutdown  )
+    {
+        pthread_mutex_unlock(&m_pool->lock); 
+        return -1; //退出
+    }
+	// 将任务加入任务队列
+    m_pool->queue_task[m_pool->queue_front].task = task;
+    m_pool->queue_task[m_pool->queue_front].arg = arg;
+	// 更新队列头指针
+    m_pool->queue_front = (m_pool->queue_front + 1) % m_pool->queue_max;
+	// 当前任务队列中的任务数加一
+    ++(m_pool->queue_cur);
+	// 通知消费者线程有新的任务可取
+    pthread_cond_signal(&m_pool->not_empty);
+	
+    pthread_mutex_unlock(&m_pool->lock); // 解锁
+    return 0;
+}
+
+/* 工作线程函数 消费者*/
+void * thread_pool::Custom(void * arg)
+{
+	// 获取线程池对象指针
+    pool_t * p = (pool_t*)arg;
+    task_t task;
+    while(p->thread_shutdown)  // 线程池未关闭
+    {
+        pthread_mutex_lock(&p->lock);// 上锁
+		// 当前任务队列中没有任务，且线程池未关闭
+        while(p->queue_cur == 0 && p->thread_shutdown  )
+        {
+			// 等待有新的任务被添加到队列中
+            pthread_cond_wait(&p->not_empty,&p->lock);
+        }
+		// 线程池已关闭
+        if(!p->thread_shutdown  )
+        {
+            pthread_mutex_unlock(&p->lock);
+            pthread_exit(NULL); // 结束此线程
+        }
+		// 需要等待关闭的线程数大于零，且当前存活的线程数大于最小线程数
+        if(p->thread_wait > 0 && p->thread_alive > p->thread_min)
+        {
+            --(p->thread_wait); // 等待关闭的线程数减一
+            --(p->thread_alive);// 存活的线程数减一
+            pthread_mutex_unlock(&p->lock);// 解锁
+            pthread_exit(NULL);// 结束此线程
+        }
+		// 取出任务
+        task.task = p->queue_task[p->queue_rear].task;
+        task.arg = p->queue_task[p->queue_rear].arg;
+        p->queue_rear = (p->queue_rear + 1) % p->queue_max;// 更新队列尾指针
+        --(p->queue_cur);// 当前任务队列中的任务数减一
+        pthread_cond_signal(&p->not_full); // 通知生产者线程有新的任务可供添加
+        ++(p->thread_busy);// 忙碌的线程数加一
+        pthread_mutex_unlock(&p->lock);// 解锁
+        //执行核心工作
+        (*task.task)(task.arg);
+        pthread_mutex_lock(&p->lock);// 上锁
+        --(p->thread_busy);// 忙碌的线程数减一
+        pthread_mutex_unlock(&p->lock); // 解锁
+    }
+    return 0;
+}
+
+/* 线程池管理线程函数 */
+void *thread_pool::Manager(void *arg)
+{
+    pool_t * p = (pool_t *)arg;// 获取线程池对象指针
+    int alive = 0;
+    int cur = 0;
+    int busy = 0;
+    int add = 0;
+    while(p->thread_shutdown ) // 线程池未关闭
+    {
+        pthread_mutex_lock(&p->lock); // 上锁
+        alive = p->thread_alive; // 存活的线程数
+        busy = p->thread_busy;  // 忙碌的线程数
+        cur = p->queue_cur; // 当前任务队列中的任务数
+        pthread_mutex_unlock(&p->lock); // 解锁
+		/* 当前任务队列中的任务数大于存活的空闲线程数，或忙碌线程占比大于等于 80%，且存活的线程数小于最大线程数 */
+        if((cur > alive - busy || (float)busy / alive*100 >= (float)80 ) &&
+                p->thread_max > alive)
+        {
+            for(int j = 0;j<p->thread_min;j++)
+            {
+                for(int i = 0;i<p->thread_max;i++)
+                {
+					// 该线程不存在或已经结束
+                    if(p->tids[i] == 0 || !if_thread_alive(p->tids[i]))
+                    {
+                        pthread_mutex_lock(&p->lock);// 上锁
+						// 创建新的工作线程
+                        pthread_create(&p->tids[i],NULL,Custom,(void*)p);
+						// 存活的线程数加一
+                        ++(p->thread_alive);
+                        pthread_mutex_unlock(&p->lock);// 解锁
+                        break;
+                    }
+                }
+            }
+        }
+		/* 忙碌的线程数小于存活线程数的1/3，且存活的线程数大于最小线程数*/
+        if(busy *2 < alive - busy && alive > p->thread_min)
+        {
+            pthread_mutex_lock(&p->lock);// 上锁
+            p->thread_wait = _DEF_COUNT;// 设置需要等待关闭的线程数为默认值
+            pthread_mutex_unlock(&p->lock);// 解锁
+            for(int i=0; i<_DEF_COUNT; i++)
+            {
+                pthread_cond_signal(&p->not_empty);// 通知工作线程有新的任务可供执行
+            }
+        }
+        sleep(_DEF_TIMEOUT);// 线程挂起一段时间，节省 CPU 资源
+    }
+    return 0;
+}
+
+
+
+clogic.cpp:
+...
+查看所有
+服务端：block_epoll_net.h
+#ifndef BLOCK_EPOLL_NET_H
+#define BLOCK_EPOLL_NET_H
+
+#include <stdlib.h>
+#include <stdio.h>
+#include <stdio.h>
+#include <sys/socket.h>
+#include <sys/epoll.h>
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
+#include <string.h>
+#include <time.h>
+#include<iostream>
+#include<vector>
+#include<list>
+#include<map>
+
+#include"Thread_pool.h"
+
+#define MAX_EVENTS 4096
+using namespace  std;
+
+//阻塞IO epoll
+
+
+class Block_Epoll_Net;
+
+//数据缓存
+struct DataBuffer
+{
+    DataBuffer( Block_Epoll_Net* _pNet,  int _sock , char* _buf , int _nlen )
+        :pNet(_pNet),sockfd(_sock),buf(_buf),nlen(_nlen){}
+
+    Block_Epoll_Net* pNet;
+    int sockfd;
+    char* buf;
+    int nlen;
+
+};
+
+template<class K , class V>
+struct MyMap
+{
+public:
+    MyMap(){
+        pthread_mutex_init(&m_lock , NULL);
+    }
+
+    //获取的结果 找不到 如果是对象 v  如果是指针 应该是NULL 规定该函数使用时, 调用是确保一定有
+    bool find( K k , V& v)
+    {
+        pthread_mutex_lock(&m_lock );
+		if( m_map.count(k) == 0 ){
+			pthread_mutex_unlock(&m_lock );
+			return false;
+		}
+		v = m_map[k];
+		pthread_mutex_unlock(&m_lock );
+		return true;
+    }
+    void insert( K k , V v)
+    {
+        pthread_mutex_lock(&m_lock );
+        m_map[k] = v;
+        pthread_mutex_unlock(&m_lock );
+    }
+    void erase(K k )
+    {
+        pthread_mutex_lock(&m_lock );
+        m_map.erase(k);
+        pthread_mutex_unlock(&m_lock );
+    }
+    bool IsExist( K k )
+    {
+        bool flag = false;
+        pthread_mutex_lock(&m_lock );
+        if( m_map.count(k) > 0 )
+            flag = true;
+        pthread_mutex_unlock(&m_lock );
+        return flag;
+    }
+private:
+    pthread_mutex_t m_lock;
+    map<K , V> m_map;
+};
+
+
+//事件结构
+struct myevent_s {
+
+    int fd; //cfd listenfd
+    int epoll_fd; //epoll_create 句柄
+    int events; //EPOLLIN EPLLOUT
+    int status;/* status:1表示在监听事件中，0表示不在 */
+    Block_Epoll_Net* pNet;
+
+    myevent_s(Block_Epoll_Net* _pNet)
+    {
+        this->pNet = _pNet;
+    }
+    void eventset(int fd ,int efd/*epoll_create返回的句柄*/)
+    {
+        this->fd = fd;
+        this->events = 0;
+        this->status = 0;
+        epoll_fd = efd;
+    }
+    //上监听树
+    void eventadd( int events)
+    {
+        struct epoll_event epv = {0, {0}};
+        int op;
+        epv.data.ptr = this;
+        epv.events = this->events = events;
+        if (this->status == 1) {
+            op = EPOLL_CTL_MOD;
+        }
+        else {
+            op = EPOLL_CTL_ADD;
+            this->status = 1;
+        }
+        int ret = epoll_ctl(epoll_fd, op, this->fd, &epv);
+        if (ret < 0)
+            printf("event add failed [fd=%d], events[%d]\n", this->fd, events);
+
+        return;
+    }
+    //下监听树
+    void eventdel()
+    {
+        struct epoll_event epv = {0, {0}};
+        if (this->status != 1)
+            return;
+        epv.data.ptr = this;
+        this->status = 0;
+        epoll_ctl(epoll_fd, EPOLL_CTL_DEL, this->fd, &epv);
+        return;
+    }
+};
+
+
+class Block_Epoll_Net
+{
+public:
+    Block_Epoll_Net(){}
+    ~Block_Epoll_Net(){}
+    //由于服务器 不会主动关闭, 没有写回收
+public:
+
+    //初始化 采用回调的方式, 解决数据接收处理
+    bool InitNet(int port , void (*recv_callback)( int , char* , int ));
+    //epoll事件循环
+    void EventLoop();
+    //发送数据
+    int SendData(int fd, char* szbuf , int nlen );
+
+    //socket 设置
+    static void setNonBlockFd( int fd );
+    static void setRecvBufSize(int fd);
+    static void setSendBufSize(int fd);
+    static void setNoDelay(int fd);
+private:
+    //接收处理回调函数
+    void (*m_recv_callback)( int , char* , int );
+    //初始线程池
+    bool InitThreadPool();
+    /*接收数据和处理在两个线程完成 避免相互影响*/
+    //线程函数 处理数据包
+    static void *Buffer_Deal(void *arg);
+    //线程函数 接收数据
+    static void *recv_task(void *arg);
+
+    //epoll事件处理
+    void accept_event();
+    void recv_event(myevent_s *ev); //接收: 事件到来recv_event --> 接收数据 recv_task -> 处理 Buffer_Deal
+    void epollout_event(myevent_s *ev);
+    //监听套接字对应的是事件
+    myevent_s * m_listenEv;
+    //监听套接字
+    int m_listenfd;
+    // epoll_create 句柄
+    int m_epoll_fd;
+
+    //每一个套接字 对应一个事件结构
+    /*map*/MyMap< int , myevent_s*> m_mapSockfdToEvent;
+    /* 事件循环使用 */
+    struct epoll_event events[MAX_EVENTS+1];
+    //线程池相关
+    thread_pool *m_threadpool;
+
+
+};
+
+#endif // BLOCK_EPOLL_NET_H
+
+Thread_pool.h:
+#ifndef _THREADPOOL_H
+#define _THREADPOOL_H
+#include "packdef.h"
+
+
+typedef struct
+{
+    void * (*task)(void*);
+    void * arg;
+} task_t;
+
+typedef struct STRU_POOL_T
+{
+    STRU_POOL_T( int max,int min,int que_max );
+    int thread_max;
+    int thread_min;
+    int thread_alive;
+    int thread_busy;
+    int thread_shutdown;
+    int thread_wait;
+    int queue_max;
+    int queue_cur;
+    int queue_front;
+    int queue_rear;
+    pthread_cond_t not_full;
+    pthread_cond_t not_empty;
+    pthread_mutex_t lock;
+    task_t * queue_task;
+    pthread_t *tids;
+    pthread_t manager_tid;
+} pool_t;
+
+class thread_pool
+{
+public:
+    bool Pool_create(int,int,int);
+    void pool_destroy();
+    int Producer_add( void *(*)(void*),void*);
+    static void * Custom(void*);
+    static void * Manager(void*);
+
+    static int if_thread_alive(pthread_t);
+private:
+    pool_t * m_pool;
+};
+
+
+
+#endif
+packdef.h:
+
+#pragma once
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <sys/epoll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <errno.h>
+#include "err_str.h"
+#include <malloc.h>
+
+#include<iostream>
+#include<map>
+#include<list>
+
+
+//边界值
+#define _DEF_SIZE           45
+#define _DEF_BUFFERSIZE     1000
+#define _DEF_PORT           8000
+#define _DEF_SERVERIP       "0.0.0.0"
+#define _DEF_LISTEN         128
+#define _DEF_EPOLLSIZE      4096
+#define _DEF_IPSIZE         16
+#define _DEF_COUNT          10
+#define _DEF_TIMEOUT        10
+#define _DEF_SQLIEN         400
+#define TRUE                true
+#define FALSE               false
+
+
+
+/*-------------数据库信息-----------------*/
+#define _DEF_DB_NAME    "NetDisk"
+#define _DEF_DB_IP      "localhost"
+#define _DEF_DB_USER    "root"
+#define _DEF_DB_PWD     "colin123"
+/*--------------------------------------*/
+#define _MAX_PATH          (260)
+#define _MAX_PATH_SIZE           (260)
+#define _DEF_BUFFER         (4096)
+#define _DEF_CONTENT_SIZE	(1024)
+#define _MAX_SIZE           (40)
+
+//自定义协议   先写协议头 再写协议结构
+//登录 注册 获取好友信息 添加好友 聊天 发文件 下线请求
+#define _DEF_PACK_BASE	(10000)
+#define _DEF_PACK_COUNT (100)
+
+//注册
+#define _DEF_PACK_REGISTER_RQ	(_DEF_PACK_BASE + 0 )
+#define _DEF_PACK_REGISTER_RS	(_DEF_PACK_BASE + 1 )
+//登录
+#define _DEF_PACK_LOGIN_RQ	(_DEF_PACK_BASE + 2 )
+#define _DEF_PACK_LOGIN_RS	(_DEF_PACK_BASE + 3 )
+
+
+//返回的结果
+//注册请求的结果
+#define tel_is_exist		(0)
+#define name_is_exist		(1)
+#define register_success	(2)
+//登录请求的结果
+#define tel_not_exist		(0)
+#define password_error		(1)
+#define login_success		(2)
+
+
+typedef int PackType;
+
+//协议结构
+//注册
+typedef struct STRU_REGISTER_RQ
+{
+    STRU_REGISTER_RQ():type(_DEF_PACK_REGISTER_RQ)
+    {
+        memset( tel  , 0, sizeof(tel));
+        memset( name  , 0, sizeof(name));
+        memset( password , 0, sizeof(password) );
+    }
+    //需要手机号码 , 密码, 昵称
+    PackType type;
+    char tel[_MAX_SIZE];
+    char name[_MAX_SIZE];
+    char password[_MAX_SIZE];
+
+}STRU_REGISTER_RQ;
+
+typedef struct STRU_REGISTER_RS
+{
+    //回复结果
+    STRU_REGISTER_RS(): type(_DEF_PACK_REGISTER_RS) , result(register_success)
+    {
+    }
+    PackType type;
+    int result;
+
+}STRU_REGISTER_RS;
+
+//登录
+typedef struct STRU_LOGIN_RQ
+{
+    //登录需要: 手机号 密码
+    STRU_LOGIN_RQ():type(_DEF_PACK_LOGIN_RQ)
+    {
+        memset( tel , 0, sizeof(tel) );
+        memset( password , 0, sizeof(password) );
+    }
+    PackType type;
+    char tel[_MAX_SIZE];
+    char password[_MAX_SIZE];
+
+}STRU_LOGIN_RQ;
+
+typedef struct STRU_LOGIN_RS
+{
+    // 需要 结果 , 用户的id
+    STRU_LOGIN_RS(): type(_DEF_PACK_LOGIN_RS) , result(login_success),userid(0)
+    {
+        memset(name,0,sizeof(name));
+    }
+    PackType type;
+    int result;
+    int userid;
+    char name[_MAX_SIZE];
+
+}STRU_LOGIN_RS;
+
+
+struct UserInfo{
+    int userid;
+    std::string name;
+    int clientfd;
+};
+
+using namespace std;
+//**文件上传封装**
+////////////////////文件信息/////////////////
+struct FileInfo
+{
+
+    FileInfo():fid(0) , size(0),fileFd( 0 ), pos(0){
+
+    }
+
+    int fid;
+    string name;
+    string dir;//网盘目录
+    string time;
+    int size;//int 32位 最大值2GB -假定文件都是2G最大
+    string md5;
+    string type;
+    string absolutePath;//文件本地绝对路径
+
+    int pos; //上传或下载到什么位置
+
+    //文件描述符
+    int fileFd;
+};
+
+////////////////////文件上传/////////////////
+//上传文件请求
+#define _DEF_PACK_UPLOAD_FILE_RQ       (_DEF_PACK_BASE + 4 )
+//上传文件回复
+#define _DEF_PACK_UPLOAD_FILE_RS       (_DEF_PACK_BASE + 5 )
+
+//文件内容请求
+#define _DEF_PACK_FILE_CONTENT_RQ       (_DEF_PACK_BASE + 6 )
+//文件内容回复
+#define _DEF_PACK_FILE_CONTENT_RS       (_DEF_PACK_BASE + 7 )
+
+
+//上传文件请求
+struct STRU_UPLOAD_FILE_RQ
+{
+    STRU_UPLOAD_FILE_RQ():type(_DEF_PACK_UPLOAD_FILE_RQ)
+      ,userid(0),size(0),timestamp(0){
+        memset( fileName , 0, sizeof(fileName) );
+        memset( dir , 0, sizeof(dir) );
+        memset( md5 , 0, sizeof(md5) );
+        memset( fileType , 0, sizeof(fileType) );
+        memset( time , 0, sizeof(time) );
+    }
+    PackType type;
+    int timestamp;//时间戳用于区分不同任务
+    int userid; //服务器与时间戳配合,区分不同任务
+    char fileName[_MAX_PATH_SIZE]; //上传文件名字
+    int size;//大小
+    char dir[_MAX_PATH_SIZE];//上传到什么目录
+    char md5[_MAX_SIZE]; //上传文件的md5, 用于验证文件是否完整无误
+    char fileType[_MAX_SIZE];//文件类型
+    char time[_MAX_SIZE]; //上传时间
+};
+
+//上传文件回复
+struct STRU_UPLOAD_FILE_RS
+{
+    STRU_UPLOAD_FILE_RS(): type(_DEF_PACK_UPLOAD_FILE_RS)
+      , userid(0), fileid(0),result(1),timestamp(0){
+
+    }
+    PackType type;
+    int timestamp;//时间戳用于区分不同任务
+    int userid;//用户id
+    int fileid; //文件id
+    int result; //结果
+};
+
+
+//文件内容请求
+struct STRU_FILE_CONTENT_RQ
+{
+    STRU_FILE_CONTENT_RQ():type(_DEF_PACK_FILE_CONTENT_RQ),
+        userid(0),fileid(0),len(0),timestamp(0){
+        memset( content , 0 , sizeof(content));
+    }
+    PackType type;
+    int timestamp;//时间戳用于区分不同任务
+    int userid;//用户id
+    int fileid;//文件id
+    char content[_DEF_BUFFER];//文件内容 也叫文件块   _DEF_BUFFER  4096
+    int len;//文件内容长度
+};
+
+//文件内容回复
+struct STRU_FILE_CONTENT_RS
+{
+    STRU_FILE_CONTENT_RS():type(_DEF_PACK_FILE_CONTENT_RS),
+        userid(0),fileid(0),result(1),len(0),timestamp(0){
+
+    }
+    PackType type;
+    int timestamp;//时间戳用于区分不同任务
+    int userid;//用户id
+    int fileid;//文件id
+    int result;//结果
+    int len;//文件内容长度
+
+};
+
+/////////////////////// 获取文件信息 ///////////////////////
+
+//文件内容请求
+#define _DEF_PACK_GET_FILE_INFO_RQ       (_DEF_PACK_BASE + 8 )
+//文件内容回复
+#define _DEF_PACK_GET_FILE_INFO_RS       (_DEF_PACK_BASE + 9 )
+#define _DEF_TYPE_LEN      (10)
+
+//获取文件信息请求
+struct STRU_GET_FILE_INFO_RQ
+{
+    STRU_GET_FILE_INFO_RQ():type(_DEF_PACK_GET_FILE_INFO_RQ),userid(0){
+        memset(dir,0,sizeof(dir));
+    }
+
+    PackType type;
+    int userid;
+    char dir[_MAX_PATH_SIZE];
+};
+
+//文件信息
+struct STRU_FILE_INFO
+{
+    STRU_FILE_INFO():fileid(0),size(0){
+        memset(name,0,sizeof(name));
+        memset(time,0,sizeof(time));
+        memset(fileType,0,sizeof(fileType));
+    }
+    int fileid;
+    char name[260];
+    char time[40];
+    int size;
+    char fileType[_DEF_TYPE_LEN];
+};
+
+//获取文件信息回复
+struct STRU_GET_FILE_INFO_RS
+{
+    STRU_GET_FILE_INFO_RS():type(_DEF_PACK_GET_FILE_INFO_RS),count(0){
+        memset(dir,0,sizeof(dir));
+    }
+    void init(){
+        type = _DEF_PACK_GET_FILE_INFO_RS;
+        count = 0;
+        memset(dir,0,sizeof(dir));
+    }
+    PackType type;
+    char dir[_MAX_PATH_SIZE];
+    int count;
+    //文件信息数组
+    STRU_FILE_INFO fileInfo[]; // 柔性数组
+};
+
+////////////////////文件下载/////////////////
+//下载文件请求
+#define _DEF_PACK_DOWNLOAD_FILE_RQ			(_DEF_PACK_BASE + 10 )
+
+//下载文件夹请求
+#define _DEF_PACK_DOWNLOAD_FOLDER_RQ		(_DEF_PACK_BASE + 11 )
+
+//下载文件回复
+#define _DEF_PACK_DOWNLOAD_FILE_RS			(_DEF_PACK_BASE + 12 )
+
+//下载文件头请求
+#define _DEF_PACK_FILE_HEADER_RQ			(_DEF_PACK_BASE + 13 )
+
+//下载文件头回复
+#define _DEF_PACK_FILE_HEADER_RS			(_DEF_PACK_BASE + 14 )
+
+
+
+//下载文件请求
+struct STRU_DOWNLOAD_FILE_RQ
+{
+    STRU_DOWNLOAD_FILE_RQ():type(_DEF_PACK_DOWNLOAD_FILE_RQ)
+      ,userid(0),fileid(0),timestamp(0){
+        memset( dir , 0, sizeof(dir) );
+    }
+    PackType type;
+    int timestamp;//时间戳用于区分不同任务
+    int userid; //服务器与时间戳配合,区分不同任务
+    int fileid; //文件id
+    char dir[ _MAX_PATH_SIZE ]; //文件所属目录
+
+};
+
+//下载文件夹请求
+struct STRU_DOWNLOAD_FOLDER_RQ
+{
+    STRU_DOWNLOAD_FOLDER_RQ():type(_DEF_PACK_DOWNLOAD_FOLDER_RQ)
+      ,userid(0),fileid(0),timestamp(0){
+        memset( dir , 0, sizeof(dir) );
+    }
+    PackType type;
+    int timestamp;//时间戳用于区分不同任务
+    int userid; //服务器与时间戳配合,区分不同任务
+    int fileid; //文件id
+    char dir[ _MAX_PATH_SIZE ]; //文件所属目录
+
+};
+
+//下载文件夹头请求40
+#define _DEF_PACK_FOLDER_HEADER_RQ			(_DEF_PACK_BASE + 24 )
+//文件夹头请求
+struct STRU_FOLDER_HEADER_RQ
+{
+    STRU_FOLDER_HEADER_RQ():type(_DEF_PACK_FOLDER_HEADER_RQ)
+      ,fileid(0),timestamp(0){
+        memset( fileName , 0, sizeof(fileName) );
+        memset( dir , 0, sizeof(dir) );
+    }
+    PackType type;
+    int timestamp;
+    int fileid;
+    char fileName[_MAX_PATH_SIZE];
+    char dir[_MAX_PATH_SIZE];//路径
+};
+
+//下载文件回复 ( 一般也不会出现问题, 所以这个包也不用 )
+struct STRU_DOWNLOAD_FILE_RS
+{
+    STRU_DOWNLOAD_FILE_RS():type(_DEF_PACK_DOWNLOAD_FILE_RS)
+    ,timestamp(0),userid(0),fileid(0),result(1){
+    }
+    PackType type;
+    int timestamp;//时间戳用于区分不同任务
+    int userid; //服务器与时间戳配合,区分不同任务
+    int fileid; //文件id
+    int result; //结果
+};
+
+//文件头请求
+struct STRU_FILE_HEADER_RQ
+{
+    STRU_FILE_HEADER_RQ():type(_DEF_PACK_FILE_HEADER_RQ)
+      ,fileid(0),size(0),timestamp(0){
+        memset( fileName , 0, sizeof(fileName) );
+        memset( dir , 0, sizeof(dir) );
+        memset( md5 , 0, sizeof(md5) );
+        memset( fileType , 0, sizeof(fileType) );
+    }
+    PackType type;
+    int timestamp;
+    int fileid;
+    char fileName[_MAX_PATH_SIZE];
+    int size;//大小
+    char dir[_MAX_PATH_SIZE];//路径
+    char md5[_MAX_SIZE];
+    char fileType[_MAX_SIZE];//文件类型
+};
+
+//文件头回复
+struct STRU_FILE_HEADER_RS
+{
+    STRU_FILE_HEADER_RS(): type(_DEF_PACK_FILE_HEADER_RS)
+      , userid(0), fileid(0),result(1),timestamp(0){
+
+    }
+    PackType type;
+    int timestamp;
+    int userid;
+    int fileid;
+    int result;
+};
+
+
+//////////////////新建文件夹/////////////////////
+//新建文件夹请求
+#define _DEF_PACK_ADD_FOLDER_RQ       (_DEF_PACK_BASE + 15 )
+//新建文件夹回复
+#define _DEF_PACK_ADD_FOLDER_RS       (_DEF_PACK_BASE + 16 )
+
+//新建文件夹请求
+struct STRU_ADD_FOLDER_RQ
+{
+    STRU_ADD_FOLDER_RQ():type(_DEF_PACK_ADD_FOLDER_RQ)
+      ,timestamp(0),userid(0){
+        memset( fileName , 0, sizeof(fileName) );
+        memset( dir , 0, sizeof(dir) );
+        memset( time , 0, sizeof(time) );
+    }
+    PackType type;
+    int timestamp;
+    int userid;
+    char fileName[_MAX_PATH_SIZE];
+    char dir[_MAX_PATH_SIZE];//路径
+    char time[_MAX_SIZE]; //上传时间
+};
+
+//新建文件夹回复
+struct STRU_ADD_FOLDER_RS
+{
+    STRU_ADD_FOLDER_RS(): type(_DEF_PACK_ADD_FOLDER_RS)
+     ,timestamp(0) ,userid(0), result(1){
+
+    }
+    PackType type;
+    int timestamp;
+    int userid;
+    int result;
+};
+
+
+//////////快传（秒传）/////////////////
+//秒传回复
+#define _DEF_PACK_QUICK_UPLOAD_RS       (_DEF_PACK_BASE + 17 )
+struct STRU_QUICK_UPLOAD_RS
+{
+    STRU_QUICK_UPLOAD_RS():type( _DEF_PACK_QUICK_UPLOAD_RS )
+    ,timestamp(0) , userid(0) , result(1){
+    }
+    PackType type;
+    int timestamp;
+    int userid;
+    int result;
+};
+
+
+///////////////分享文件/////////////////
+//////分享文件请求
+#define _DEF_PACK_SHARE_FILE_RQ      (_DEF_PACK_BASE + 18 )
+
+//////分享文件回复
+#define _DEF_PACK_SHARE_FILE_RS      (_DEF_PACK_BASE + 19 )
+
+//分享文件请求：包含 谁 分享 什么目录下面的 哪些文件（文件id 数组）  分享时间
+struct STRU_SHARE_FILE_RQ
+{
+    void init(){
+        type = _DEF_PACK_SHARE_FILE_RQ;
+        userid = 0;
+        memset( dir , 0 , sizeof(dir) );
+        memset( shareTime , 0 , sizeof(shareTime) );
+        itemCount = 0;
+    }
+    PackType type;
+    int userid;
+    char dir[_MAX_PATH_SIZE ];
+    char shareTime[_MAX_SIZE];
+    int itemCount;
+    int fileidArray[];
+};
+
+//收到回复，就刷新分享列表
+struct STRU_SHARE_FILE_RS{
+    STRU_SHARE_FILE_RS():type(_DEF_PACK_SHARE_FILE_RS),result(0){
+
+    }
+     PackType type;
+     int result;
+};
+
+//////////刷新分享列表////////////////
+//获取自己的分享请求
+#define _DEF_PACK_MY_SHARE_RQ       (_DEF_PACK_BASE + 20)
+//获取自己的分享回复
+#define _DEF_PACK_MY_SHARE_RS        (_DEF_PACK_BASE + 21 )
+
+//获取自己的分享请求 谁获取 考虑加个时间，比如获取半个月的todo
+struct STRU_MY_SHARE_RQ{
+    STRU_MY_SHARE_RQ ():type ( _DEF_PACK_MY_SHARE_RQ ) , userid (0){
+
+    }
+    PackType type;
+    int userid;// 考虑加入时间 获取指定时间范围的分享
+};
+
+//分享文件信息：名字 大小 分享时间 链接 (密码 todo)
+struct STRU_MY_SHARE_FILE{
+    char name[_MAX_PATH_SIZE];
+    int size;
+    char time[_MAX_SIZE];
+    int shareLink;
+};
+//获取自己的分享回复 分享文件的列表 文件：名字 大小 分享时间 链接 (密码 todo)
+struct STRU_MY_SHARE_RS{
+    void init(){
+        type = _DEF_PACK_MY_SHARE_RS;
+        itemCount = 0;
+    }
+    PackType type;
+    int itemCount;
+    STRU_MY_SHARE_FILE items[];
+};
+
+
+/////////////////////////////获取分享//////////////////////////////////
+//获取分享请求
+#define _DEF_PACK_GET_SHARE_RQ       (_DEF_PACK_BASE + 22 )
+//获取分享回复
+#define _DEF_PACK_GET_SHARE_RS       (_DEF_PACK_BASE + 23 )
+
+//获取分享
+struct STRU_GET_SHARE_RQ
+{
+    STRU_GET_SHARE_RQ():type(_DEF_PACK_GET_SHARE_RQ)
+      ,userid(0), shareLink(0){
+        memset(dir , 0 , sizeof(dir));
+        memset(time , 0 , sizeof(time));
+    }
+    PackType type;
+    int userid;
+    int shareLink; // 9位 首位是1-9 数字
+    char dir[_MAX_PATH_SIZE];
+    char time[_MAX_SIZE];
+    //直接加载这个路径下面
+};
+
+//获取分享回复 :收到刷新
+struct STRU_GET_SHARE_RS
+{
+    STRU_GET_SHARE_RS():type(_DEF_PACK_GET_SHARE_RS)
+      ,result(0) {
+        memset(dir , 0 , sizeof(dir));
+    }
+    PackType type;
+    int result;
+    char dir[_MAX_PATH_SIZE];
+};
+
+
+//////////////////删除文件///////////////////
+//删除文件请求
+#define _DEF_PACK_DELETE_FILE_RQ       (_DEF_PACK_BASE + 25 )
+//删除文件回复
+#define _DEF_PACK_DELETE_FILE_RS       (_DEF_PACK_BASE + 26 )
+
+//删除文件请求 : 某人 删除某路径下的 某文件 fileid数组
+struct STRU_DELETE_FILE_RQ
+{
+    void init()
+    {
+        type = _DEF_PACK_DELETE_FILE_RQ;
+        userid = 0;
+        fileCount = 0;
+        memset( dir , 0 , sizeof(dir) );
+    }
+    PackType type;
+    int userid;
+    char dir[_MAX_PATH_SIZE];
+    int fileCount;
+    int fileidArray[];
+};
+
+//删除文件回复
+struct STRU_DELETE_FILE_RS
+{
+    STRU_DELETE_FILE_RS():type(_DEF_PACK_DELETE_FILE_RS)
+      ,result(1){
+        memset( dir , 0 , sizeof(dir) );
+    }
+    PackType type;
+    int result;
+    char dir[_MAX_PATH_SIZE];
+};
+
+
+TCPKernel.h:
+#ifndef _TCPKERNEL_H
+#define _TCPKERNEL_H
+
+
+#include"block_epoll_net.h"
+#include "Mysql.h"
+
+
+//类成员函数指针 , 用于定义协议映射表
+class TcpKernel;
+typedef int sock_fd;
+
+
+#define NetPackMap(a)  TcpKernel::GetInstance()->m_NetPackMap[ a - _DEF_PACK_BASE ]
+
+class CLogic;
+typedef void (CLogic::*PFUN)(sock_fd,char*,int nlen);
+
+class TcpKernel
+{
+public:
+    //单例模式
+    static TcpKernel* GetInstance();
+
+    //开启核心服务
+    int Open(int port);
+    //初始化随机数
+    void initRand();
+    //设置协议映射
+    void setNetPackMap();
+    //关闭核心服务
+    void Close();
+    //处理网络接收
+    static void DealData(sock_fd clientfd, char*szbuf, int nlen);
+    //事件循环
+    void EventLoop();
+    //发送数据
+    void SendData( sock_fd clientfd, char*szbuf, int nlen );
+
+private:
+    TcpKernel();
+    ~TcpKernel();
+    //数据库
+    CMysql * m_sql;
+    //网络
+    Block_Epoll_Net * m_tcp;
+    //协议映射表
+    PFUN m_NetPackMap[_DEF_PACK_COUNT];
+
+    CLogic* m_logic;
+    friend class CLogic;
+};
+
+#endif
+block_epoll_net.cpp:
+#include "block_epoll_net.h"
+
+
+bool Block_Epoll_Net::InitNet(int port, void (*recv_callback)(int, char *, int))
+{
+    m_recv_callback = recv_callback;
+    InitThreadPool();
+
+    int flags = 1;
+    int ret = 0;
+    m_listenEv = new myevent_s(this);
+
+    //creat a tcp socket
+    m_listenfd = socket(AF_INET, SOCK_STREAM, 0);
+    if ( m_listenfd  == -1 ){
+        perror("create socket error");
+        return false;
+    }
+
+    //set REUSERADDR
+    ret = setsockopt(m_listenfd, SOL_SOCKET, SO_REUSEADDR, (char *)&flags, sizeof(flags));
+    if ( ret == -1 ){
+        perror("setsockopt error");
+        return false;
+    }
+
+    //监听套接字m_listenfd 采用 LT 非阻塞模式
+    //set NONBLOCK
+    setNonBlockFd( m_listenfd );
+
+    struct sockaddr_in local_addr;
+    bzero( &local_addr , sizeof(sockaddr_in) );
+    //set address
+    local_addr.sin_family = AF_INET;
+    local_addr.sin_port = htons(port);
+    local_addr.sin_addr.s_addr = INADDR_ANY;
+
+    //bind addr
+    ret = bind(m_listenfd, (struct sockaddr *)&local_addr, sizeof(struct sockaddr_in));
+    if( ret == -1 ) {
+        perror("bind error");
+        close(m_listenfd);
+        return false;
+    }
+
+    if (listen(m_listenfd, 128) == -1 ){
+        perror("listen error");
+        close(m_listenfd);
+        return false;
+    }
+
+    //create epoll
+    m_epoll_fd = epoll_create( MAX_EVENTS );
+
+    m_listenEv->eventset(m_listenfd ,m_epoll_fd );
+    //将监听套接字 添加到epoll中 , 模式LT 非阻塞
+    m_listenEv->eventadd( EPOLLIN);
+
+
+    return true;
+}
+
+bool Block_Epoll_Net::InitThreadPool()
+{
+
+    m_threadpool = new thread_pool;
+
+    //创建拥有10个线程的线程池 最大线程数200 环形队列最大值50000
+    if( (m_threadpool->Pool_create(200,10,50000)) == false )
+    {
+        perror("Create Thread_Pool Failed:");
+        exit(-1);
+    }
+
+    return true;
+}
+
+void Block_Epoll_Net::EventLoop()
+{
+    printf("EventLoop:server running\n");
+    int  i = 0;
+    while (1) {
+
+        /* 等待事件发生 */
+        int nfd = epoll_wait( m_epoll_fd, events, MAX_EVENTS+1, 1000);
+        if (nfd < 0) {
+            printf("epoll_wait error, exit\n");
+//            break;
+            continue;
+        }
+        for (i = 0; i < nfd; i++) {
+            struct myevent_s *ev = (struct myevent_s *)events[i].data.ptr;
+            int fd = ev->fd;
+            if ( (events[i].events & EPOLLIN) ) {
+                if( fd == m_listenfd )
+                    accept_event();
+                else
+                    recv_event( ev );
+            }
+            if ((events[i].events & EPOLLOUT) ) {
+                epollout_event( ev );
+            }
+        }
+    }
+}
+
+void Block_Epoll_Net::accept_event()
+{
+    struct sockaddr_in caddr;
+    socklen_t len = sizeof(caddr);
+    int clientfd ;
+    if ((clientfd = accept(m_listenfd, (struct sockaddr *)&caddr, &len)) == -1) {
+        if (errno != EAGAIN && errno != EINTR) {
+            /* 暂时不做出错处理 */
+        }
+        printf("%s: accept, %s\n", __func__, strerror(errno));
+        return;
+    }
+//    //客户端接收使用阻塞模式 更简单 适合入门
+//    //设置非阻塞
+//    setNonBlockFd( clientfd );
+
+    //设置接收缓冲区大小
+    setRecvBufSize( clientfd );
+    //设置发送缓冲区大小
+    setRecvBufSize( clientfd );
+    //设置 无延迟
+    setNoDelay( clientfd );
+
+    myevent_s * clientEv = new myevent_s(this);
+    clientEv->eventset( clientfd , m_epoll_fd );
+    // 使用EPOLLONESHOT epoll监听不会重复检测 避免多线程并发 使得同一个套接字接收是排队的
+    clientEv->eventadd(  EPOLLIN/*|EPOLLET*/|EPOLLONESHOT );
+
+    //m_mapSockfdToEvent[clientfd] = clientEv;
+    m_mapSockfdToEvent.insert(clientfd , clientEv);
+
+    printf("new connect [%s:%d][time:%ld] \n",
+           inet_ntoa(caddr.sin_addr), ntohs(caddr.sin_port), time(NULL) );
+    return;
+}
+
+
+
+
+void Block_Epoll_Net::recv_event( myevent_s *ev)
+{
+    //接收事件采用线程池 多线程处理, 由于使用EPOLLONESHOT , 避免同一套机字的线程并发问题
+     m_threadpool->Producer_add(  recv_task , (void*) ev );
+}
+
+void* Block_Epoll_Net::recv_task(void* arg)
+{
+    myevent_s * ev = (myevent_s*)arg;
+    //利用全局指针 方便操作
+    Block_Epoll_Net * pthis = ev->pNet;
+
+    //接收和处理分离
+    int nRelReadNum = 0;
+    int nPackSize = 0;
+    char *pSzBuf = NULL;
+    do
+    {
+        nRelReadNum = read(ev->fd,&nPackSize,sizeof(nPackSize) );
+        if(nRelReadNum <= 0)
+            break;
+
+        pSzBuf = new char[nPackSize];
+        int nOffSet = 0;
+        nRelReadNum = 0;
+        //接收包的数据
+        while(nPackSize)
+        {
+            nRelReadNum = recv(ev->fd,pSzBuf+nOffSet,nPackSize,0);
+            if(nRelReadNum <= 0)
+                break;
+
+            nOffSet += nRelReadNum;
+            nPackSize -= nRelReadNum;
+        }
+        //接收和处理分离 跑线程池里其他线程处理 , 避免处理影响接收
+        DataBuffer * buffer = new DataBuffer(ev->pNet , ev->fd , pSzBuf , nOffSet );
+        pthis->m_threadpool->Producer_add(  Buffer_Deal , (void*) buffer );
+
+        // 这次接收完 要重新注册事件  此时 EPOLL MODE -> EPOLLIN|EPOLLONESHOT 没有修改, 使用重复值
+        ev->eventadd(  ev->events );
+
+        return 0;
+
+    }while(0);
+
+// 借助 do..while 在最后统一处理错误  避免使用goto语句
+    ev->eventdel();
+    close(ev->fd);
+    //回收event结构
+    //pthis->m_mapSockfdToEvent.erase( ev->fd );
+    pthis->m_mapSockfdToEvent.erase( ev->fd );
+    delete ev;
+    return NULL;
+
+}
+
+void * Block_Epoll_Net::Buffer_Deal( void * arg )
+{
+    DataBuffer * buffer = (DataBuffer *)arg;
+    if( !buffer ) return NULL;
+
+    buffer->pNet->m_recv_callback(buffer->sockfd,buffer->buf,buffer->nlen);
+
+ //   printf("pszbuf = %p \n",buffer->buf);
+    if(buffer->buf != NULL)
+    {
+        delete [] buffer->buf;
+        buffer->buf = NULL;
+    }
+    delete buffer;
+    return 0;
+}
+
+void Block_Epoll_Net::epollout_event( myevent_s *ev )
+{
+    // epoll LT模式 阻塞模式 发送阻塞 , 不用监听EPOLLOUT事件
+}
+
+
+
+int Block_Epoll_Net::SendData(int fd, char *szbuf, int nlen)
+{
+    // 发送不可分割 避免多线程并发
+    // 先包大小, 再数据包 , 一次放入缓冲区
+
+    /*
+     +--------------+------------------+---------------------+
+     |<-- 4bytes -->|<-- 4bytes协议头 ->|<--  协议其他内容    ->|
+     +--------------+------------------+---------------------+
+     |<- packsize ->|<------------ 数据包 struct ------------>|
+     * */
+
+    int nPackSize = nlen + 4;
+    vector<char> vecbuf( nPackSize , 0);
+    //vecbuf.resize( nPackSize );
+
+    char* buf = &* vecbuf.begin();
+    char* tmp = buf;
+    *(int*)tmp = nlen;//按四个字节int写入
+    tmp += sizeof(int );
+    memcpy( tmp , szbuf , nlen );
+
+    int res = send( fd,(const char *)buf, nPackSize ,0);
+
+    return res;
+}
+
+void Block_Epoll_Net::setNonBlockFd(int fd)
+{
+    int flags = 0;
+    flags = fcntl(fd, F_GETFL, 0);
+    int ret = fcntl(fd, F_SETFL, flags|O_NONBLOCK);
+    if( ret == -1)
+        perror("setNonBlockFd fail:");
+}
+
+void Block_Epoll_Net::setRecvBufSize( int fd)
+{
+    //接收缓冲区
+    int nRecvBuf = 256*1024;//设置为 256 K
+    setsockopt(fd,SOL_SOCKET,SO_RCVBUF,(const char*)&nRecvBuf,sizeof(int));
+}
+
+void Block_Epoll_Net::setSendBufSize( int fd)
+{
+    //发送缓冲区
+    int nSendBuf=128*1024;//设置为 128 K
+    setsockopt(fd,SOL_SOCKET,SO_SNDBUF,(const char*)&nSendBuf,sizeof(int));
+}
+
+#include<netinet/tcp.h>
+void Block_Epoll_Net::setNoDelay( int fd)
+{
+    //nodelay
+    int value = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY ,(char *)&value, sizeof(int));
+}
+clogic.cpp:
+﻿#include "clogic.h"
+
+void CLogic::setNetPackMap()
+{
+    NetPackMap(_DEF_PACK_REGISTER_RQ)    = &CLogic::RegisterRq;
+    NetPackMap(_DEF_PACK_LOGIN_RQ)       = &CLogic::LoginRq;
+    NetPackMap(_DEF_PACK_UPLOAD_FILE_RQ)   = &CLogic::UploadFileRq;
+    NetPackMap(_DEF_PACK_FILE_CONTENT_RQ)   = &CLogic::FileContentRq;
+    NetPackMap(_DEF_PACK_GET_FILE_INFO_RQ)   = &CLogic::GetFileInfoRq;
+    NetPackMap(_DEF_PACK_DOWNLOAD_FILE_RQ)   = &CLogic::DownloadFileRq;
+    NetPackMap(_DEF_PACK_FILE_HEADER_RS)   = &CLogic::FileHeaderRs;
+    NetPackMap(_DEF_PACK_FILE_CONTENT_RS)   = &CLogic::FileContentRs;
+    NetPackMap(_DEF_PACK_ADD_FOLDER_RQ)   = &CLogic::AddFolderRq;
+    NetPackMap(_DEF_PACK_SHARE_FILE_RQ)   = &CLogic::ShareFileRq;
+    NetPackMap(_DEF_PACK_MY_SHARE_RQ)   = &CLogic::MyShareRq;
+    NetPackMap(_DEF_PACK_GET_SHARE_RQ)   = &CLogic::GetShareRq;
+    NetPackMap(_DEF_PACK_DOWNLOAD_FOLDER_RQ)   = &CLogic::DownloadFolderRq;
+    NetPackMap(_DEF_PACK_DELETE_FILE_RQ)   = &CLogic::DeleteFileRq;
+}
+
+#define _DEF_COUT_FUNC_    cout << "clientfd:"<< clientfd << __func__ << endl;
+
+#define DEF_PATH "/home/colin/NetDisk/"
+//注册
+void CLogic::RegisterRq(sock_fd clientfd,char* szbuf,int nlen)
+{
+    //cout << "clientfd:"<< clientfd << __func__ << endl;
+    _DEF_COUT_FUNC_
+   
+    //拆包 tel password name
+    STRU_REGISTER_RQ * rq = (STRU_REGISTER_RQ*)szbuf;
+    STRU_REGISTER_RS rs;
+    // 根据tel 查看手机号是否存在
+    char sqlstr[1000] = "";
+    sprintf(sqlstr,"select u_tel from t_user where u_tel = '%s';",rq->tel);
+    list<string> lstRes;
+    bool res = m_sql->SelectMysql(sqlstr,1,lstRes);
+    if(!res)
+        std::cout<<"select fail:"<<sqlstr<<std::endl;
+
+    if(lstRes.size()!=0){
+        //存在 返回
+         rs.result = tel_is_exist;
+    }else{
+        //不存在 查看 查看昵称是否存在
+        sprintf(sqlstr,"select u_tel from t_user where u_name = '%s';",rq->name);
+        list<string> lstRes;
+        bool res = m_sql->SelectMysql(sqlstr,1,lstRes);
+        if(!res)
+            std::cout<<"select fail:"<<sqlstr<<std::endl;
+        if(lstRes.size()!=0){
+            //存在 返回
+            rs.result = name_is_exist;
+        }else{
+            //不存在
+            rs.result = register_success;
+            // 注册成功，写入信息
+            sprintf(sqlstr,"insert into t_user(u_tel,u_password,u_name)"
+                          " values ('%s','%s','%s');",rq->tel,rq->password,rq->name);
+            m_sql->UpdataMysql(sqlstr);
+
+            //取出某人的id
+            sprintf(sqlstr,"select u_id from t_user "
+                    "where u_tel = '%s' and u_password ='%s';",rq->tel,rq->password);
+            lstRes.clear();
+            bool res = m_sql->SelectMysql(sqlstr,1,lstRes);
+            if(!res)
+                std::cout<<"select fail:"<<sqlstr<<std::endl;
+            if(lstRes.size()!=0){
+                int id = stoi(lstRes.front());
+                lstRes.pop_front();
+
+                //网盘：创建该人对应的目录 id 命名
+                //默认路径 DEF_PATH  /home/colin/NetDisk/
+                char pathbuf[_MAX_PATH] = "";
+                sprintf(pathbuf,"%s%d/",DEF_PATH,id);
+
+                //创建路径
+                umask(0); //设置权限掩码
+                mkdir(pathbuf,0777);//创建目录，并设置权限0777
+            }
+        }
+    }
+    SendData(clientfd,(char*)&rs,sizeof(rs));
+}
+
+//登录
+void CLogic::LoginRq(sock_fd clientfd ,char* szbuf,int nlen)
+{
+//    cout << "clientfd:"<< clientfd << __func__ << endl;
+    _DEF_COUT_FUNC_
+
+    //拆包 tel password name
+    STRU_LOGIN_RQ * rq = (STRU_LOGIN_RQ*)szbuf;
+    STRU_LOGIN_RS rs;
+    //根据tel 查id password，name
+    char sqlstr[1000] = "";
+    sprintf(sqlstr,"select u_id,u_password,u_name from t_user where u_tel = '%s';",rq->tel);
+    list<string> lstRes;
+    bool res = m_sql->SelectMysql(sqlstr,3,lstRes);
+    if(!res)
+        std::cout<<"select fail:"<<sqlstr<<std::endl;
+    if(lstRes.size()==0){
+        //没有
+        rs.result = tel_not_exist;
+    }else{
+        //有
+        //读数据
+        int id = stoi(lstRes.front());
+        lstRes.pop_front();
+        string strPassword = lstRes.front();
+        lstRes.pop_front();
+        string strName = lstRes.front();
+        lstRes.pop_front();
+
+        //密码是否一致
+        if(strcmp(strPassword.c_str(),rq->password) !=0){
+            //不一致 返回
+            rs.result = password_error;
+        }else{
+            //一致
+            rs.result = login_success;
+
+            rs.userid = id;
+            strcpy(rs.name,strName.c_str());
+
+            //用户身份
+            //需要创建用户身份结构
+
+            //首先看是否已经在map中，如果不在，直接创建
+            UserInfo * info = nullptr;
+            if(!m_mapIDUserInfo.find(id,info)){
+                info = new UserInfo;
+            }else{
+                //如果存在，考虑让其下线
+            }
+            //赋值
+            info->name = strName;
+            info->clientfd = clientfd;
+            info->userid = id;
+            //写入map
+            m_mapIDUserInfo.insert(id,info);
+        }
+    }
+    SendData( clientfd , (char*)&rs , sizeof rs );
+}
+
+//上传文件请求
+void CLogic::UploadFileRq(sock_fd clientfd, char *szbuf, int nlen)
+{
+    _DEF_COUT_FUNC_;
+    //拆包
+    STRU_UPLOAD_FILE_RQ * rq = (STRU_UPLOAD_FILE_RQ *)szbuf;
+    //查看是否秒传 todo
+    {
+        //判断这个文件是否已经上传过
+        //根据 md5  state = 1 查数据库 得到id
+        //如果 state是0 怎么处理？ 客户端 给拒绝 或者挂起这个请求 )
+        char sqlbuf[ 1000] ="";
+        sprintf( sqlbuf , "select f_id from t_file where f_MD5 = '%s' and f_state = 1;", rq->md5 );
+        list<string> lstRes;
+        bool res = m_sql->SelectMysql( sqlbuf , 1 , lstRes );
+        if( !res ){
+            cout << "select fail:"<<sqlbuf <<endl; return;
+        }
+        if( lstRes.size() > 0 ){//已上传 查到了
+            int fileid = stoi( lstRes.front() ); lstRes.pop_front();
+
+            //写入用户文件关系 由于有触发器 文件引用计数自动+1
+            sprintf( sqlbuf , "insert into t_user_file ( u_id , f_id , f_dir , f_name , f_uploadtime ) values( %d , %d , '%s' , '%s' , '%s' );", rq->userid , fileid , rq->dir , rq->fileName , rq->time );
+
+            res = m_sql->UpdataMysql( sqlbuf );
+            if( !res ){
+                printf( "update fail:%s\n" , sqlbuf );
+            }
+            //写回复包 客户端收到之后 就更新列表
+            STRU_QUICK_UPLOAD_RS rs;
+            rs.result = 1;
+            rs.timestamp = rq->timestamp;
+            rs.userid = rq->userid;
+            //发送
+            SendData( clientfd , (char*)&rs ,sizeof(rs));
+            //返回
+            return;
+        }
+    }
+    //不是秒传
+    //文件信息创建，打开文件
+    FileInfo * info = new FileInfo;
+    char strpath[1000] = "";
+    sprintf(strpath,"%s%d%s%s",DEF_PATH,rq->userid,rq->dir,rq->md5);
+    //DEF_PATH+ userid +dir + name-md5
+    info->absolutePath = strpath; //通过这个写数据库 打开文件 文件名字 md5
+    info->dir = rq->dir;
+    info->fid;
+    info->md5 = rq->md5;
+    info->name = rq->fileName;
+    info->size = rq->size;
+    info->time = rq->time;
+    info->type = rq->type;
+    //使用linux 文件io操作
+    info->fileFd = open(strpath,O_CREAT |O_WRONLY |O_TRUNC, 00777);
+    if(info->fileFd <0){
+        std::cout<<"file open fail"<<std::endl;
+        return;
+    }
+    //map存储文件信息
+    int64_t user_time = rq->userid * getNumber() + rq->timestamp;
+    m_mapTimestampToFileInfo.insert(user_time,info);
+
+    //数据库记录
+        //插入文件信息（引用计数 0 ，状态 0 -> 上传结束后改为1）
+        char sqlbuf[1000] = "";
+        sprintf(sqlbuf,"insert into t_file ( f_size,f_path ,f_MD5 ,f_count ,f_state ,f_type ) "
+                       "values (%d, '%s','%s', 0,0,'file');",rq->size,strpath,rq->md5);
+        bool res = m_sql->UpdataMysql(sqlbuf);
+        if(!res){
+            printf("update fail:%s\n",sqlbuf);
+        }
+        //查文件id
+        sprintf(sqlbuf,"select f_id from t_file where f_path = '%s' and f_MD5 = '%s'",strpath,rq->md5);
+        list<string>lstRes;
+        res = m_sql->SelectMysql(sqlbuf,1,lstRes);
+        if(!res){
+            printf("select fail:%s\n",sqlbuf);
+        }
+        if(lstRes.size()>0){
+            info->fid = stoi(lstRes.front());
+        }
+        lstRes.clear();
+        //插入用户文件关系（由于触发器 引用计数->1）
+        sprintf(sqlbuf,"insert into t_user_file ( u_id , f_id , f_dir , f_name , f_uploadtime )"
+                "values( %d , %d , '%s' , '%s' , '%s' );",rq->userid,info->fid,
+                rq->dir,rq->fileName,rq->time);
+        res = m_sql->UpdataMysql(sqlbuf);
+        if(!res){
+            printf("update fail:%s\n",sqlbuf);
+        }
+    //写回复包
+    STRU_UPLOAD_FILE_RS rs;
+    rs.fileid = info->fid;
+    rs.result = 1;
+    rs.timestamp = rq->timestamp;
+    rs.userid = rq->userid;
+
+    SendData(clientfd,(char*)&rs,sizeof(rs));
+}
+
+//文件块请求
+void CLogic::FileContentRq(sock_fd clientfd, char *szbuf, int nlen)
+{
+    _DEF_COUT_FUNC_
+    //拆包
+    STRU_FILE_CONTENT_RQ* rq = (STRU_FILE_CONTENT_RQ*)szbuf;
+
+    //获取文件信息
+    int64_t user_time = rq->userid * getNumber() + rq->timestamp;
+    FileInfo * info = nullptr;
+    if( !m_mapTimestampToFileInfo.find( user_time , info ) ){
+          cout<< "file not found" <<endl;
+          return;
+     }
+     STRU_FILE_CONTENT_RS rs;
+     //写入
+     int len = write (info->fileFd , rq->content , rq->len );
+     if ( len != rq->len ){
+         //失败 跳回到读取之前
+         rs.result = 0;
+         lseek ( info->fileFd , -1*len , SEEK_CUR );
+     } else {
+         //成功 pos更新位置
+         rs.result =1 ;
+         info->pos += len;
+         //看是否到达末尾
+         if ( info->pos >= info->size){
+            //是 关闭文件
+            close(info->fileFd);
+            //回收map节点
+            m_mapTimestampToFileInfo.erase(user_time);
+            delete info;
+            info = nullptr;
+            //更新数据库 把文件信息的状态更新为1,表示已完成
+            char sqlbuf[1000] = "";
+            sprintf(sqlbuf,"update t_file set f_state = 1 where f_id = %d;",rq->fileid);
+            bool res = m_sql->UpdataMysql(sqlbuf);
+            if(!res){
+                cout<<"update fail:"<<sqlbuf<<endl;
+            }
+         }
+     }
+     //返回结果
+     rs.fileid = rq->fileid;
+     rs.len = rq->len;
+     rs.timestamp = rq->timestamp;
+     rs.userid = rq->userid;
+     SendData(clientfd,(char*)&rs,sizeof(rs));
+}
+
+void CLogic::GetFileInfoRq(sock_fd clientfd, char *szbuf, int nlen)
+{
+    _DEF_COUT_FUNC_
+    //拆包
+    STRU_GET_FILE_INFO_RQ * rq = (STRU_GET_FILE_INFO_RQ *)szbuf;
+
+    //根据 id dir 查表(视图) 获取文件信息
+
+    char sqlbuf[1000] = "";
+    sprintf( sqlbuf , "select f_id , f_name , f_size , f_uploadtime , f_type from      user_file_info where u_id = %d and f_dir = '%s' and f_state = 1;" , rq->userid , rq->dir );
+    list<string> lstRes;
+    bool res = m_sql->SelectMysql( sqlbuf , 5 , lstRes );
+    if(!res ){
+        cout << "select fail:"<<sqlbuf<<endl;
+        return;
+    }
+    if( lstRes.size() == 0 ) return;
+    int count = lstRes.size() / 5;
+
+    //写回复包
+    int packlen = sizeof(STRU_GET_FILE_INFO_RS) + count * sizeof(STRU_FILE_INFO);
+    STRU_GET_FILE_INFO_RS * rs = (STRU_GET_FILE_INFO_RS *)malloc(packlen);
+
+    rs->init();
+    rs->count = count;
+    strcpy( rs->dir , rq->dir );
+
+    for(int i = 0;i< count;++i){
+        int f_id = stoi( lstRes.front() ); lstRes.pop_front();
+        string name = lstRes.front() ; lstRes.pop_front();
+        int f_size = stoi( lstRes.front() ); lstRes.pop_front();
+        string time = lstRes.front() ; lstRes.pop_front();
+        string f_type = lstRes.front() ; lstRes.pop_front();
+
+        rs->fileInfo[i].fileid = f_id;
+        strcpy( rs->fileInfo[i].fileType , f_type.c_str() ) ;
+        strcpy( rs->fileInfo[i].name , name.c_str() );
+        strcpy( rs->fileInfo[i].time , time.c_str() );
+        rs->fileInfo[i].size = f_size;
+    }
+
+    //发送
+    SendData(clientfd,(char*)rs,packlen);
+    //回收
+    free(rs);
+}
+
+//下载文件请求
+void CLogic::DownloadFileRq(sock_fd clientfd, char *szbuf, int nlen)
+{
+    _DEF_COUT_FUNC_;
+    //拆包
+    STRU_DOWNLOAD_FILE_RQ * rq = (STRU_DOWNLOAD_FILE_RQ *)szbuf;
+
+    //查数据库 查什么? f_name , f_path , f_MD5 , f_size
+    char sqlbuf[1000] = "";
+    sprintf( sqlbuf ,"select f_name , f_path , f_MD5 , f_size from user_file_info where u_id = %d and f_dir = '%s' and f_id = %d", rq->userid , rq->dir , rq->fileid );
+    list<string> lstRes;
+    bool res = m_sql->SelectMysql( sqlbuf , 4 , lstRes );
+    if( !res ){
+        cout << "select fail:"<< sqlbuf << endl;
+        return;
+    }
+    //如果没有 返回
+    if( lstRes.size() == 0 ) return;
+
+    string strName = lstRes.front(); lstRes.pop_front();
+    string strPath = lstRes.front(); lstRes.pop_front();
+    string strMD5 = lstRes.front(); lstRes.pop_front();
+    int size = stoi(lstRes.front() ); lstRes.pop_front();
+
+    //有 写文件信息
+    FileInfo * info = new FileInfo;
+    info->absolutePath = strPath;
+    info->dir = rq->dir;
+    info->fid = rq->fileid;
+
+    info->md5 = strMD5;
+    info->name = strName;
+    info->size = size ;
+    info->type = "file";
+
+    info->fileFd = open( info->absolutePath.c_str() , O_RDONLY );
+    if( info->fileFd <= 0 ){
+        cout << "file open fail" <<endl;
+        return;
+    }
+
+    //key求出来
+    int64_t user_time = rq->userid* getNumber() + rq->timestamp;
+    //存到map里面
+    m_mapTimestampToFileInfo.insert( user_time , info);
+
+    //发送文件头请求
+    STRU_FILE_HEADER_RQ headrq; 
+    strcpy( headrq.dir , rq->dir ) ;
+    headrq.fileid = rq->fileid ;
+    strcpy( headrq.fileName , info->name.c_str() ) ;
+    strcpy( headrq.md5, info->md5.c_str() ) ;
+    strcpy( headrq.fileType , "file");
+    headrq.size = info->size;
+    headrq.timestamp = rq->timestamp ;
+
+    SendData( clientfd , (char*)&headrq , sizeof(headrq) );
+}
+
+void CLogic::DownloadFolderRq(sock_fd clientfd, char *szbuf, int nlen)
+{
+    _DEF_COUT_FUNC_;
+    //拆包
+    STRU_DOWNLOAD_FOLDER_RQ * rq = (STRU_DOWNLOAD_FOLDER_RQ*)szbuf;
+    //查数据库表，拿到信息，查的属性：
+    //f_id , f_name , f_path , f_MD5 , f_size , f_dir , f_type
+    char sqlbuf[1000] = "";
+    sprintf( sqlbuf ,"select f_type ,f_id , f_name , f_path , f_MD5 , f_size ,f_dir from user_file_info where u_id = %d and f_dir = '%s' and f_id = %d;" , rq->userid , rq->dir , rq->fileid );
+    list<string> lstRes;
+    bool res = m_sql->SelectMysql( sqlbuf , 7 , lstRes);
+    if( !res ){
+       cout << "select fail:"<<sqlbuf <<endl;
+       return;
+    }
+    if(lstRes.size() == 0) return;
+    string type = lstRes.front(); lstRes.pop_front();
+    int timestamp = rq->timestamp;
+    //下载文件夹
+    DownloadFolder(rq->userid,rq->timestamp,clientfd,lstRes);
+}
+void CLogic::DownloadFolder(int userid, int& timestamp, sock_fd clientfd,list<string>&lstRes)
+{
+    //顺序一致
+    int fileid = stoi(lstRes.front() ); lstRes.pop_front();
+    string strName = lstRes.front(); lstRes.pop_front();
+    string strPath = lstRes.front(); lstRes.pop_front();
+    string strMD5 = lstRes.front(); lstRes.pop_front();
+    int size = stoi(lstRes.front() ); lstRes.pop_front();
+    string dir = lstRes.front(); lstRes.pop_front();
+    //string type = lstRes.front(); lstRes.pop_front();
+    //发送创建文件夹请求
+    STRU_FOLDER_HEADER_RQ rq;
+    rq.timestamp = ++timestamp;
+    strcpy(rq.dir,dir.c_str());
+    rq.fileid = fileid;
+    strcpy(rq.fileName,strName.c_str());
+    SendData(clientfd,(char*)&rq,sizeof(rq));
+    //拼接路径
+    string newdir = dir + strName + "/";
+    //查询 newdir userid 所有文件信息（包含type）
+    char sqlbuf[1000] = "";
+    sprintf( sqlbuf , "select f_type ,f_id , f_name , f_path , f_MD5 , f_size ,f_dir from user_file_info where u_id = %d and f_dir = '%s' ;" ,userid , newdir.c_str() );
+    list<string> newlstRes;
+    bool res = m_sql->SelectMysql( sqlbuf , 7 , newlstRes);
+    if( !res ){
+       cout << "select fail:"<<sqlbuf <<endl;
+       return;
+    }
+    while(newlstRes.size() != 0){
+        string type = newlstRes.front(); newlstRes.pop_front();
+        if(type == "file"){
+            //如果是文件，下载文件流程
+            DownloadFile(userid, timestamp, clientfd, newlstRes);
+        }else{
+            //如果是文件夹，递归
+            DownloadFolder(userid, timestamp, clientfd, newlstRes);
+        }
+    }
+}
+void CLogic::DownloadFile(int userid,int& timestamp,sock_fd clientfd,list<string>&lstRes){
+    int fileid = stoi(lstRes.front() ); lstRes.pop_front();
+    string strName = lstRes.front(); lstRes.pop_front();
+    string strPath = lstRes.front(); lstRes.pop_front();
+    string strMD5 = lstRes.front(); lstRes.pop_front();
+    int size = stoi(lstRes.front() ); lstRes.pop_front();
+    string dir = lstRes.front(); lstRes.pop_front();
+    string type = lstRes.front(); lstRes.pop_front();
+//  fileid  dir  timestamp  clientfd
+    //有 写文件信息
+    FileInfo * info = new FileInfo;
+    info->absolutePath = strPath;
+    info->dir = dir;
+    info->fid = fileid;
+
+    info->md5 = strMD5;
+    info->name = strName;
+    info->size = size ;
+    info->type = "file";
+
+    info->fileFd = open( info->absolutePath.c_str() , O_RDONLY );
+    if( info->fileFd <= 0 ){
+        cout << "file open fail" <<endl;
+        return;
+    }
+
+    //key求出来
+    int64_t user_time = userid* getNumber() + (++timestamp);
+    //存到map里面
+    m_mapTimestampToFileInfo.insert( user_time , info);
+
+    //发送文件头请求
+    STRU_FILE_HEADER_RQ headrq;
+    strcpy( headrq.dir , dir.c_str() );
+    headrq.fileid = fileid ;
+    strcpy( headrq.fileName , info->name.c_str() ) ;
+    strcpy( headrq.md5, info->md5.c_str() ) ;
+    strcpy( headrq.fileType , "file");
+    headrq.size = info->size;
+    headrq.timestamp = timestamp ;
+
+    SendData( clientfd , (char*)&headrq , sizeof(headrq) );
+}
+
+void CLogic::DeleteFileRq(sock_fd clientfd, char *szbuf, int nlen)
+{
+    //拆包
+    STRU_DELETE_FILE_RQ * rq = (STRU_DELETE_FILE_RQ *)szbuf;
+    //id列表
+    for(int i = 0;i< rq->fileCount; ++i){
+        int fileid = rq->fileidArray[i];
+        //删除每一项
+        DeleteOneItem(rq->userid,fileid,rq->dir);
+    }
+    //写回复
+    STRU_DELETE_FILE_RS rs;
+    rs.result = 1;
+    strcpy(rs.dir,rq->dir);
+    SendData(clientfd,(char*)&rs,sizeof(rs));
+}
+void CLogic::DeleteOneItem(int userid,int fileid,string dir){
+    //删除文件需要 u_id f_dir f_id
+    //需要知道到底是什么类型  type  name  path
+    //再次查询 id 看能不能找到数据库记录 ，如果不能 ，删除本地文件
+    char sqlbuf[1000] = "";
+    sprintf( sqlbuf , "select f_type,f_name,f_path from user_file_info where u_id = %d and f_id = %d and f_dir = '%s';" ,userid, fileid,dir.c_str() );
+    list<string> lst;
+    bool res = m_sql->SelectMysql( sqlbuf,3,lst);
+    if(!res)
+    {
+        cout << "SelectMysql fail:"<<sqlbuf <<endl;return;
+    }
+    if(lst.size() == 0) return;
+    string type = lst.front();lst.pop_front();
+    string name = lst.front();lst.pop_front();
+    string path = lst.front();lst.pop_front();
+    if( type == "file" ){
+        DeleteFile( userid , fileid , dir , path );
+    }else{
+        DeleteFolder( userid , fileid , dir , name );
+    }
+}
+void CLogic::DeleteFile( int userid , int fileid , string dir , string path )
+{
+    //删除用户文件对应的关系
+    char sqlbuf[1000] = "";
+    sprintf( sqlbuf , "delete from t_user_file where u_id = %d and f_id = %d and f_dir = '%s';" , userid , fileid , dir.c_str() );
+    bool res = m_sql->UpdataMysql( sqlbuf);
+    if(!res)
+    {
+        cout << "delete fail:"<<sqlbuf <<endl;return;
+    }
+    //再次查询 id 看能不能找到数据库记录 ，如果不能 ，删除本地文件
+    sprintf( sqlbuf , "select f_id from t_file where f_id = %d" , fileid );
+    list<string> lst;
+    res = m_sql->SelectMysql( sqlbuf,1,lst);
+    if(!res)
+    {
+        cout << "SelectMysql fail:"<<sqlbuf <<endl;return;
+    }
+    if(lst.size() == 0){
+        unlink(path.c_str());  //文件io 删除文件
+    }
+}
+void CLogic::DeleteFolder( int userid , int fileid , string dir , string name )
+{
+    //删除用户文件对应的关系 u_id f_dir f_id
+    char sqlbuf[1000] = "";
+    sprintf( sqlbuf , "delete from t_user_file where u_id = %d and f_id = %d and f_dir = '%s';" , userid , fileid , dir.c_str() );
+    bool res = m_sql->UpdataMysql( sqlbuf);
+    if(!res)
+    {
+        cout << "delete fail:"<<sqlbuf <<endl;return;
+    }
+    //拼接新路径
+    std::string newdir = dir + name + "/";
+    //查表 根据新路径查表 得到列表 f_id f_type name path
+    sprintf( sqlbuf , "select f_type,f_id,f_name,f_path from user_file_info where u_id = %d  and f_dir = '%s';" ,userid,newdir.c_str() );
+    list<string> lst;
+    res = m_sql->SelectMysql( sqlbuf,4,lst);
+    if(!res)
+    {
+        cout << "SelectMysql fail:"<<sqlbuf <<endl;return;
+    }
+    while( lst.size() != 0 )
+    {
+        //循环
+        string type = lst.front(); lst.pop_front();
+        int fileid = stoi( lst.front() ); lst.pop_front();
+        string name = lst.front(); lst.pop_front();
+        string path = lst.front(); lst.pop_front();
+        if(type == "file"){
+            //如果是文件
+            DeleteFile( userid ,  fileid , newdir ,  path );
+        }else{
+            //如果是文件夹
+            DeleteFolder( userid ,  fileid , newdir ,  name);
+        }
+    }
+}
+
+//文件头回复
+void CLogic::FileHeaderRs(sock_fd clientfd, char *szbuf, int nlen)
+{
+    _DEF_COUT_FUNC_;
+    //拆包
+    STRU_FILE_HEADER_RS* rs = (STRU_FILE_HEADER_RS*)szbuf;
+
+    //拿到文件信息
+    int64_t user_time = rs->userid*getNumber()+ rs->timestamp;
+    FileInfo* info = nullptr;
+    if( !m_mapTimestampToFileInfo.find( user_time , info )) return;
+
+    //发文件内容请求
+    STRU_FILE_CONTENT_RQ rq;
+    //读文件
+    rq.len = read( info->fileFd , rq.content , _DEF_BUFFER );
+    if( rq.len < 0 ){
+        perror( "read file error:");
+        return;
+    }
+    rq.fileid = rs->fileid ;
+    rq.timestamp = rs->timestamp;
+    rq.userid = rs->userid ;
+
+    SendData( clientfd , (char*)&rq , sizeof(rq) );
+}
+
+//文件内容回复
+void CLogic::FileContentRs(sock_fd clientfd, char *szbuf, int nlen)
+{
+    _DEF_COUT_FUNC_;
+    //拆包
+    STRU_FILE_CONTENT_RS * rs = (STRU_FILE_CONTENT_RS *)szbuf;
+
+    //文件信息结构
+    int64_t user_time = rs->userid * getNumber() + rs->timestamp;
+    FileInfo* info = nullptr;
+    if( !m_mapTimestampToFileInfo.find( user_time , info )) return;
+    //判断是否成功
+    if( rs->result != 1 ){
+        //不成功 跳回去
+        lseek( info->fileFd , -1*(rs->len) , SEEK_CUR );
+    }else{
+        //成功  pos +=len
+        info->pos += rs->len;
+        //判断是否结束
+        if( info->pos >= info->size ){
+            //是 关闭文件 回收 退出
+            close( info->fileFd );
+            m_mapTimestampToFileInfo.erase( user_time);
+            delete info;
+            info = nullptr;
+            return;
+            }
+     }
+    //写文件内容请求
+    STRU_FILE_CONTENT_RQ rq;
+    //读文件
+    rq.len = read( info->fileFd , rq.content , _DEF_BUFFER );
+    if( rq.len == 0 ) return;
+    if( rq.len < 0 ){
+        perror( "read fail");
+        return;
+    }
+    rq.fileid = rs->fileid;
+    rq.timestamp = rs->timestamp;
+    rq.userid = rs->userid;
+
+    //发送
+    SendData(clientfd,(char*)&rq,sizeof(rq));
+}
+
+//新建文件夹请求
+void CLogic::AddFolderRq(sock_fd clientfd, char *szbuf, int nlen)
+{
+    _DEF_COUT_FUNC_;
+    STRU_ADD_FOLDER_RQ * rq = (STRU_ADD_FOLDER_RQ *)szbuf;
+
+    //数据库写表 插入文件信息
+    //t_file  f_size , f_path , f_count , f_MD5 , f_state , f_type
+    char pathbuf[1000] ="";
+    sprintf(pathbuf , "%s%d%s%s", DEF_PATH , rq->userid , rq->dir , rq->fileName );
+    ///root/id/dir/name
+
+    char sqlbuf[1000] ="";
+    sprintf( sqlbuf , "insert into t_file ( f_size , f_path , f_count , f_MD5 , f_state , f_type ) values ( 0 , '%s', 0, '?' , 1 , 'folder');", pathbuf );
+    bool res = m_sql->UpdataMysql( sqlbuf );
+    if(!res ){
+        cout << "update fail:"<<sqlbuf <<endl;
+        return;
+    }
+
+    //查询 id
+    sprintf(sqlbuf,"select f_id from t_file where f_path = '%s';",pathbuf);
+    list<string>lstRes;
+    res = m_sql->SelectMysql(sqlbuf,1,lstRes);
+    if(!res ){
+        cout << "selectMysql fail:"<<sqlbuf <<endl;
+        return;
+    }
+    if(lstRes.size() == 0) return;
+    int id = stoi(lstRes.front()); lstRes.pop_front();
+
+    //写入用户文件关系 -- 隐藏 触发器引用计数会+1
+    //u_id , f_id ,f_dir ,f_name , f_uploadtime
+    sprintf( sqlbuf , "insert into t_user_file (u_id , f_id ,f_dir ,f_name , f_uploadtime ) values ( %d , %d , '%s' , '%s' , '%s');", rq->userid , id , rq->dir ,rq->fileName , rq->time );
+    res = m_sql->UpdataMysql( sqlbuf );
+    if(!res ){
+        cout << "update fail:"<<sqlbuf <<endl;
+        return;
+    }
+    //创建目录
+    umask(0);
+    mkdir( pathbuf , 0777);
+
+    //写回复
+    STRU_ADD_FOLDER_RS rs;
+    rs.result = 1;
+    rs.timestamp = rq->timestamp;
+    rs.userid = rq->userid;
+    //发送
+    SendData(clientfd,(char*)&rs,sizeof(rs));
+}
+
+void CLogic::ShareFileRq(sock_fd clientfd, char *szbuf, int nlen)
+{
+    _DEF_COUT_FUNC_;
+    //拆包
+    STRU_SHARE_FILE_RQ *rq = (STRU_SHARE_FILE_RQ*)szbuf;
+    //随机生成分享链接
+    //分享码规则 9位分享码
+    int link = 0;
+    do{
+        link = 1 + random()%9; //1-9
+        link *= 1000000000;
+        link += random()%1000000000;
+        //去重 查链接是否已经存在
+        char sqlbuf[1000] = "";
+        sprintf(sqlbuf,"select s_link from t_user_file where s_link = %d;",link);
+        list<string>lstRes;
+        bool res = m_sql->SelectMysql(sqlbuf,1,lstRes);
+        if(!res){
+            cout<<"select fail"<<sqlbuf<<endl;
+        }
+        if(lstRes.size()>0){
+            link = 0;
+        }
+    }while(link == 0);
+
+    //遍历所有文件，将其分享链接设置
+    int itemCount = rq->itemCount;
+    for(int i =0;i<itemCount;++i){
+        ShareItem(rq->userid,rq->fileidArray[i],rq->dir,rq->shareTime,link);
+    }
+    //写回复
+    STRU_SHARE_FILE_RS rs;
+    rs.result = 1;
+    SendData(clientfd,(char*)&rs,sizeof(rs));
+}
+
+//获取个人分享的所有文件信息
+void CLogic::MyShareRq(sock_fd clientfd, char *szbuf, int nlen)
+{
+    //拆包
+    STRU_MY_SHARE_RQ * rq = (STRU_MY_SHARE_RQ * )szbuf;
+    //rq->userid;
+    //根据id 查询 获得分享文件列表
+    //查的内容 f_name f_size s_linkTime s_link
+    char sqlbuf[1000] = "";
+    sprintf( sqlbuf , "select f_name ,f_size, s_linkTime ,s_link from user_file_info where u_id = %d and s_link is not null  and s_linkTime is not null;" , rq->userid );
+    list<string> lst;
+    bool res = m_sql->SelectMysql( sqlbuf , 4 , lst );
+    if(!res ){
+        cout << "select fail:"<<sqlbuf << endl; return;
+    }
+    int count = lst.size();
+    if( (count/4 == 0 ) || ( count %4 != 0 ) ) return;
+
+    count /= 4;
+    //写回复
+    int packlen = sizeof( STRU_MY_SHARE_RS ) + count* sizeof( STRU_MY_SHARE_FILE );
+
+    STRU_MY_SHARE_RS *rs = (STRU_MY_SHARE_RS *)malloc(packlen);
+    rs->init();
+    rs->itemCount = count;
+    for( int i = 0 ; i < count ; ++i){
+        string name = lst.front(); lst.pop_front();
+        int size = stoi( lst.front()); lst.pop_front();
+        string time =lst.front(); lst.pop_front();
+        int link = stoi(lst.front()); lst.pop_front();
+
+        strcpy( rs->items[i].name , name.c_str() );
+        rs->items[i].size =size;
+        strcpy( rs->items[i].time , time.c_str() );
+        rs->items[i].shareLink = link;
+    }
+
+    //发送
+    SendData( clientfd , (char*)rs , packlen );
+
+    free(rs);
+}
+
+void CLogic::GetShareRq(sock_fd clientfd, char *szbuf, int nlen)
+{
+    _DEF_COUT_FUNC_;
+    //拆包
+    STRU_GET_SHARE_RQ * rq = (STRU_GET_SHARE_RQ *)szbuf;
+    //根据分享码 查询到一系列文件
+    //查询属性: f_id  f_name f_dir(分享人的) f_type u_id(分享人的)
+    /*select f_id , f_name, f_dir , f_type ,u_id from user_file_info where s_link = 181315416;*/
+    char sqlbuf[1000] ="";
+    sprintf( sqlbuf , "select f_id , f_name, f_dir , f_type ,u_id from user_file_info where s_link = %d;" , rq->shareLink );
+    list<string > lst;
+    bool res = m_sql->SelectMysql( sqlbuf , 5, lst );
+    if(!res ){
+        cout << "select fail :" << sqlbuf <<endl;return;
+    }
+
+    STRU_GET_SHARE_RS rs;
+    if( lst.size() == 0 ){
+        rs.result = 0;
+        SendData( clientfd , (char*)&rs , sizeof(rs));
+        return;
+    }
+    rs.result = 1;
+    if( lst.size() %5 != 0 ) return;
+    //遍历文件列表
+    while( lst.size() != 0 ){
+        int fileid = stoi (lst.front() ); lst.pop_front();
+        string name = lst.front(); lst.pop_front();
+        string fromdir = lst.front(); lst.pop_front();
+        string type = lst.front(); lst.pop_front();
+        int fromuserid = stoi (lst.front() ); lst.pop_front();
+
+        if( type == "file"){
+        //如果是文件
+            //插入信息到 用户文件关系表
+            GetShareByFile(rq->userid,fileid,rq->dir,name,rq->time);
+        }else{
+        //如果是文件夹
+            //插入信息到 用户文件关系表
+            //拼接路径  获取人目录 /->/06/  分享人的目录 /->/06/
+            //根据新路径 在分享人那边查询 文件夹下的文件
+            //遍历列表 --> 递归
+            GetShareByFolder(rq->userid,fileid,rq->dir,name,rq->time,fromuserid,fromdir);
+            }
+        }
+        //写回复包
+        strcpy( rs.dir , rq->dir );
+        //发送
+        SendData( clientfd , (char*)&rs , sizeof(rs) );
+}
+void CLogic::GetShareByFile( int userid, int fileid , string dir , string name , string time )
+{
+    char sqlbuf[1000] = "";
+    sprintf( sqlbuf , "insert into t_user_file ( u_id , f_id , f_dir , f_name , f_uploadtime ) values( %d , %d , '%s' , '%s' , '%s' );", userid , fileid, dir.c_str() , name.c_str() , time.c_str() );
+
+    bool res = m_sql->UpdataMysql( sqlbuf );
+    if( !res ){
+        printf( "update fail:%s\n" , sqlbuf );
+    }
+}
+void CLogic::GetShareByFolder( int userid , int fileid , string dir , string name , string time , int fromuserid , string fromdir )
+{
+    //是文件夹
+    //插入信息到 用户文件关系表
+    GetShareByFile( userid , fileid , dir , name , time );
+    //拼接路径
+    //获取人目录 /->/06/
+    string newdir = dir + name + "/";
+    //分享人的目录 /->/06/
+    string newfromdir = fromdir + name + "/";
+
+    //根据新路径 在分享人那边查询 文件夹下的文件
+    char sqlbuf[1000] ="";
+    sprintf( sqlbuf , "select f_id , f_name , f_type from user_file_info where u_id = %d and f_dir = '%s';", fromuserid , newfromdir.c_str() );
+    list<string > lst;
+    bool res = m_sql->SelectMysql( sqlbuf , 3 , lst );
+    if(!res ){
+        cout << "select fail :" << sqlbuf <<endl;return;
+    }
+    //遍历列表
+    while( lst.size() != 0 ){
+        int fileid = stoi( lst.front()); lst.pop_front();
+        string name = lst.front(); lst.pop_front();
+        string type = lst.front(); lst.pop_front();
+
+        if( type == "file"){
+        //是文件
+            GetShareByFile( userid , fileid , newdir , name , time );
+        }else{
+        //是文件夹 ->递归
+            GetShareByFolder( userid , fileid , newdir , name , time , fromuserid , newfromdir );
+        }
+    }
+}
+
+
+void CLogic::ShareItem(int userid, int fileid, string dir, string time, int link)
+{
+    char sqlbuf[1000] = "";
+    sprintf(sqlbuf,"update t_user_file set s_link = '%d',s_linkTime = '%s' where u_id = %d and f_id = %d and f_dir = '%s';",link,time.c_str(),userid,fileid,dir.c_str());
+    list<string>lstRes;
+    bool res = m_sql->UpdataMysql(sqlbuf);
+    if(!res){
+        cout<<"UpdataMysql fail"<<sqlbuf<<endl;
+        return;
+    }
+}
+Thread_pool.cpp:
+#include <Thread_pool.h>
+#include "packdef.h"
+
+/* 自定义线程池结构体 */
+STRU_POOL_T::STRU_POOL_T(int max, int min, int que_max)
+{
+    //初始化标志
+	this->thread_max = max;  		// 最大线程数
+	this->thread_min = min;  		// 最小线程数
+	this->thread_alive = 0;  		// 存活的线程数(初始为 0)
+	this->thread_busy = 0;   		// 忙碌的线程数(初始为 0)
+	this->thread_shutdown = TRUE;  	// 线程池的关闭状态(初始为 TRUE)
+	this->thread_wait = 0;   		// 需要等待关闭的线程数(初始为 0)
+	this->queue_max = que_max;  	// 任务队列所能容纳的最大任务数
+	this->queue_cur = 0;     		// 当前任务队列中的任务数(初始为 0)
+	this->queue_front = 0;   		// 队列头指针(初始为 0)
+	this->queue_rear = 0;    		// 队列尾指针(初始为 0)
+
+    //初始化互斥锁 条件变量
+    if(pthread_cond_init(&this->not_full,NULL)!=0 ||
+            pthread_cond_init(&this->not_empty,NULL)!=0 ||
+            pthread_mutex_init(&this->lock,NULL)!=0)
+    {
+        err_str("init cond or mutex error:",-1); // 错误处理
+    }
+    //初始化线程数组
+    if((this->tids = (pthread_t*)malloc(sizeof(pthread_t)*max)) == NULL)
+    {
+        err_str("malloc tids error:",-1);// 错误处理
+    }
+    bzero(this->tids,sizeof(pthread_t)*max); // 清空线程数组
+    //初始化任务队列
+    if((this->queue_task = (task_t*)malloc(sizeof(task_t)*que_max))==NULL)
+    {
+        err_str("malloc task queue error:",-1);// 错误处理
+    }
+
+}
+
+
+/* 检查线程是否存活 */
+int thread_pool::if_thread_alive(pthread_t tid)
+{
+    if((pthread_kill(tid,0)) == -1)
+    {
+        if(errno == ESRCH) // 线程不存在
+            return FALSE;
+    }
+
+    return TRUE;
+}
+
+/* 创建线程池 */
+bool thread_pool::Pool_create(int max,int min,int que_max)
+{
+    m_pool = new STRU_POOL_T( max , min , que_max );// 创建线程池对象
+
+    int err = 0;
+    for(int i=0; i< min; i++) // 创建最小数量的工作线程
+    {
+        if((err = pthread_create(&m_pool->tids[i],NULL,  Custom, (void*)m_pool))>0)
+        {
+            printf("create custom error:%s\n",strerror(err));// 错误处理
+            return false;
+        }
+        ++(m_pool->thread_alive);// 存活的线程数加一
+    }
+
+    if((err = pthread_create(&(m_pool->manager_tid),NULL, Manager,(void*)m_pool))>0)// 创建管理线程
+    {
+        printf("create custom error:%s\n",strerror(err));// 错误处理
+        return false;
+    }
+    return true;
+}
+
+
+/* 添加任务 生产者*/
+int thread_pool::Producer_add( void *(*task)(void *arg),void *arg)
+{
+    pthread_mutex_lock(&m_pool->lock);// 上锁
+	// 当前任务队列已满，且线程池未关闭
+    while(m_pool->queue_cur == m_pool->queue_max && m_pool->thread_shutdown  )
+    {
+		// 队列已满，等待有任务被取出
+        pthread_cond_wait(&m_pool->not_full,&m_pool->lock);
+    }
+	// 线程池已关闭
+    if(!m_pool->thread_shutdown  )
+    {
+        pthread_mutex_unlock(&m_pool->lock); 
+        return -1; //退出
+    }
+	// 将任务加入任务队列
+    m_pool->queue_task[m_pool->queue_front].task = task;
+    m_pool->queue_task[m_pool->queue_front].arg = arg;
+	// 更新队列头指针
+    m_pool->queue_front = (m_pool->queue_front + 1) % m_pool->queue_max;
+	// 当前任务队列中的任务数加一
+    ++(m_pool->queue_cur);
+	// 通知消费者线程有新的任务可取
+    pthread_cond_signal(&m_pool->not_empty);
+	
+    pthread_mutex_unlock(&m_pool->lock); // 解锁
+    return 0;
+}
+
+/* 工作线程函数 消费者*/
+void * thread_pool::Custom(void * arg)
+{
+	// 获取线程池对象指针
+    pool_t * p = (pool_t*)arg;
+    task_t task;
+    while(p->thread_shutdown)  // 线程池未关闭
+    {
+        pthread_mutex_lock(&p->lock);// 上锁
+		// 当前任务队列中没有任务，且线程池未关闭
+        while(p->queue_cur == 0 && p->thread_shutdown  )
+        {
+			// 等待有新的任务被添加到队列中
+            pthread_cond_wait(&p->not_empty,&p->lock);
+        }
+		// 线程池已关闭
+        if(!p->thread_shutdown  )
+        {
+            pthread_mutex_unlock(&p->lock);
+            pthread_exit(NULL); // 结束此线程
+        }
+		// 需要等待关闭的线程数大于零，且当前存活的线程数大于最小线程数
+        if(p->thread_wait > 0 && p->thread_alive > p->thread_min)
+        {
+            --(p->thread_wait); // 等待关闭的线程数减一
+            --(p->thread_alive);// 存活的线程数减一
+            pthread_mutex_unlock(&p->lock);// 解锁
+            pthread_exit(NULL);// 结束此线程
+        }
+		// 取出任务
+        task.task = p->queue_task[p->queue_rear].task;
+        task.arg = p->queue_task[p->queue_rear].arg;
+        p->queue_rear = (p->queue_rear + 1) % p->queue_max;// 更新队列尾指针
+        --(p->queue_cur);// 当前任务队列中的任务数减一
+        pthread_cond_signal(&p->not_full); // 通知生产者线程有新的任务可供添加
+        ++(p->thread_busy);// 忙碌的线程数加一
+        pthread_mutex_unlock(&p->lock);// 解锁
+        //执行核心工作
+        (*task.task)(task.arg);
+        pthread_mutex_lock(&p->lock);// 上锁
+        --(p->thread_busy);// 忙碌的线程数减一
+        pthread_mutex_unlock(&p->lock); // 解锁
+    }
+    return 0;
+}
+
+/* 线程池管理线程函数 */
+void *thread_pool::Manager(void *arg)
+{
+    pool_t * p = (pool_t *)arg;// 获取线程池对象指针
+    int alive = 0;
+    int cur = 0;
+    int busy = 0;
+    int add = 0;
+    while(p->thread_shutdown ) // 线程池未关闭
+    {
+        pthread_mutex_lock(&p->lock); // 上锁
+        alive = p->thread_alive; // 存活的线程数
+        busy = p->thread_busy;  // 忙碌的线程数
+        cur = p->queue_cur; // 当前任务队列中的任务数
+        pthread_mutex_unlock(&p->lock); // 解锁
+		/* 当前任务队列中的任务数大于存活的空闲线程数，或忙碌线程占比大于等于 80%，且存活的线程数小于最大线程数 */
+        if((cur > alive - busy || (float)busy / alive*100 >= (float)80 ) &&
+                p->thread_max > alive)
+        {
+            for(int j = 0;j<p->thread_min;j++)
+            {
+                for(int i = 0;i<p->thread_max;i++)
+                {
+					// 该线程不存在或已经结束
+                    if(p->tids[i] == 0 || !if_thread_alive(p->tids[i]))
+                    {
+                        pthread_mutex_lock(&p->lock);// 上锁
+						// 创建新的工作线程
+                        pthread_create(&p->tids[i],NULL,Custom,(void*)p);
+						// 存活的线程数加一
+                        ++(p->thread_alive);
+                        pthread_mutex_unlock(&p->lock);// 解锁
+                        break;
+                    }
+                }
+            }
+        }
+		/* 忙碌的线程数小于存活线程数的1/3，且存活的线程数大于最小线程数*/
+        if(busy *2 < alive - busy && alive > p->thread_min)
+        {
+            pthread_mutex_lock(&p->lock);// 上锁
+            p->thread_wait = _DEF_COUNT;// 设置需要等待关闭的线程数为默认值
+            pthread_mutex_unlock(&p->lock);// 解锁
+            for(int i=0; i<_DEF_COUNT; i++)
+            {
+                pthread_cond_signal(&p->not_empty);// 通知工作线程有新的任务可供执行
+            }
+        }
+        sleep(_DEF_TIMEOUT);// 线程挂起一段时间，节省 CPU 资源
+    }
+    return 0;
+}
+
+
+
+clogic.cpp:
+﻿#include "clogic.h"
+
+void CLogic::setNetPackMap()
+{
+    NetPackMap(_DEF_PACK_REGISTER_RQ)    = &CLogic::RegisterRq;
+    NetPackMap(_DEF_PACK_LOGIN_RQ)       = &CLogic::LoginRq;
+    NetPackMap(_DEF_PACK_UPLOAD_FILE_RQ)   = &CLogic::UploadFileRq;
+    NetPackMap(_DEF_PACK_FILE_CONTENT_RQ)   = &CLogic::FileContentRq;
+    NetPackMap(_DEF_PACK_GET_FILE_INFO_RQ)   = &CLogic::GetFileInfoRq;
+    NetPackMap(_DEF_PACK_DOWNLOAD_FILE_RQ)   = &CLogic::DownloadFileRq;
+    NetPackMap(_DEF_PACK_FILE_HEADER_RS)   = &CLogic::FileHeaderRs;
+    NetPackMap(_DEF_PACK_FILE_CONTENT_RS)   = &CLogic::FileContentRs;
+    NetPackMap(_DEF_PACK_ADD_FOLDER_RQ)   = &CLogic::AddFolderRq;
+    NetPackMap(_DEF_PACK_SHARE_FILE_RQ)   = &CLogic::ShareFileRq;
+    NetPackMap(_DEF_PACK_MY_SHARE_RQ)   = &CLogic::MyShareRq;
+    NetPackMap(_DEF_PACK_GET_SHARE_RQ)   = &CLogic::GetShareRq;
+    NetPackMap(_DEF_PACK_DOWNLOAD_FOLDER_RQ)   = &CLogic::DownloadFolderRq;
+    NetPackMap(_DEF_PACK_DELETE_FILE_RQ)   = &CLogic::DeleteFileRq;
+}
+
+#define _DEF_COUT_FUNC_    cout << "clientfd:"<< clientfd << __func__ << endl;
+
+#define DEF_PATH "/home/colin/NetDisk/"
+//注册
+void CLogic::RegisterRq(sock_fd clientfd,char* szbuf,int nlen)
+{
+    //cout << "clientfd:"<< clientfd << __func__ << endl;
+    _DEF_COUT_FUNC_
+   
+    //拆包 tel password name
+    STRU_REGISTER_RQ * rq = (STRU_REGISTER_RQ*)szbuf;
+    STRU_REGISTER_RS rs;
+    // 根据tel 查看手机号是否存在
+    char sqlstr[1000] = "";
+    sprintf(sqlstr,"select u_tel from t_user where u_tel = '%s';",rq->tel);
+    list<string> lstRes;
+    bool res = m_sql->SelectMysql(sqlstr,1,lstRes);
+    if(!res)
+        std::cout<<"select fail:"<<sqlstr<<std::endl;
+
+    if(lstRes.size()!=0){
+        //存在 返回
+         rs.result = tel_is_exist;
+    }else{
+        //不存在 查看 查看昵称是否存在
+        sprintf(sqlstr,"select u_tel from t_user where u_name = '%s';",rq->name);
+        list<string> lstRes;
+        bool res = m_sql->SelectMysql(sqlstr,1,lstRes);
+        if(!res)
+            std::cout<<"select fail:"<<sqlstr<<std::endl;
+        if(lstRes.size()!=0){
+            //存在 返回
+            rs.result = name_is_exist;
+        }else{
+            //不存在
+            rs.result = register_success;
+            // 注册成功，写入信息
+            sprintf(sqlstr,"insert into t_user(u_tel,u_password,u_name)"
+                          " values ('%s','%s','%s');",rq->tel,rq->password,rq->name);
+            m_sql->UpdataMysql(sqlstr);
+
+            //取出某人的id
+            sprintf(sqlstr,"select u_id from t_user "
+                    "where u_tel = '%s' and u_password ='%s';",rq->tel,rq->password);
+            lstRes.clear();
+            bool res = m_sql->SelectMysql(sqlstr,1,lstRes);
+            if(!res)
+                std::cout<<"select fail:"<<sqlstr<<std::endl;
+            if(lstRes.size()!=0){
+                int id = stoi(lstRes.front());
+                lstRes.pop_front();
+
+                //网盘：创建该人对应的目录 id 命名
+                //默认路径 DEF_PATH  /home/colin/NetDisk/
+                char pathbuf[_MAX_PATH] = "";
+                sprintf(pathbuf,"%s%d/",DEF_PATH,id);
+
+                //创建路径
+                umask(0); //设置权限掩码
+                mkdir(pathbuf,0777);//创建目录，并设置权限0777
+            }
+        }
+    }
+    SendData(clientfd,(char*)&rs,sizeof(rs));
+}
+
+//登录
+void CLogic::LoginRq(sock_fd clientfd ,char* szbuf,int nlen)
+{
+//    cout << "clientfd:"<< clientfd << __func__ << endl;
+    _DEF_COUT_FUNC_
+
+    //拆包 tel password name
+    STRU_LOGIN_RQ * rq = (STRU_LOGIN_RQ*)szbuf;
+    STRU_LOGIN_RS rs;
+    //根据tel 查id password，name
+    char sqlstr[1000] = "";
+    sprintf(sqlstr,"select u_id,u_password,u_name from t_user where u_tel = '%s';",rq->tel);
+    list<string> lstRes;
+    bool res = m_sql->SelectMysql(sqlstr,3,lstRes);
+    if(!res)
+        std::cout<<"select fail:"<<sqlstr<<std::endl;
+    if(lstRes.size()==0){
+        //没有
+        rs.result = tel_not_exist;
+    }else{
+        //有
+        //读数据
+        int id = stoi(lstRes.front());
+        lstRes.pop_front();
+        string strPassword = lstRes.front();
+        lstRes.pop_front();
+        string strName = lstRes.front();
+        lstRes.pop_front();
+
+        //密码是否一致
+        if(strcmp(strPassword.c_str(),rq->password) !=0){
+            //不一致 返回
+            rs.result = password_error;
+        }else{
+            //一致
+            rs.result = login_success;
+
+            rs.userid = id;
+            strcpy(rs.name,strName.c_str());
+
+            //用户身份
+            //需要创建用户身份结构
+
+            //首先看是否已经在map中，如果不在，直接创建
+            UserInfo * info = nullptr;
+            if(!m_mapIDUserInfo.find(id,info)){
+                info = new UserInfo;
+            }else{
+                //如果存在，考虑让其下线
+            }
+            //赋值
+            info->name = strName;
+            info->clientfd = clientfd;
+            info->userid = id;
+            //写入map
+            m_mapIDUserInfo.insert(id,info);
+        }
+    }
+    SendData( clientfd , (char*)&rs , sizeof rs );
+}
+
+//上传文件请求
+void CLogic::UploadFileRq(sock_fd clientfd, char *szbuf, int nlen)
+{
+    _DEF_COUT_FUNC_;
+    //拆包
+    STRU_UPLOAD_FILE_RQ * rq = (STRU_UPLOAD_FILE_RQ *)szbuf;
+    //查看是否秒传 todo
+    {
+        //判断这个文件是否已经上传过
+        //根据 md5  state = 1 查数据库 得到id
+        //如果 state是0 怎么处理？ 客户端 给拒绝 或者挂起这个请求 )
+        char sqlbuf[ 1000] ="";
+        sprintf( sqlbuf , "select f_id from t_file where f_MD5 = '%s' and f_state = 1;", rq->md5 );
+        list<string> lstRes;
+        bool res = m_sql->SelectMysql( sqlbuf , 1 , lstRes );
+        if( !res ){
+            cout << "select fail:"<<sqlbuf <<endl; return;
+        }
+        if( lstRes.size() > 0 ){//已上传 查到了
+            int fileid = stoi( lstRes.front() ); lstRes.pop_front();
+
+            //写入用户文件关系 由于有触发器 文件引用计数自动+1
+            sprintf( sqlbuf , "insert into t_user_file ( u_id , f_id , f_dir , f_name , f_uploadtime ) values( %d , %d , '%s' , '%s' , '%s' );", rq->userid , fileid , rq->dir , rq->fileName , rq->time );
+
+            res = m_sql->UpdataMysql( sqlbuf );
+            if( !res ){
+                printf( "update fail:%s\n" , sqlbuf );
+            }
+            //写回复包 客户端收到之后 就更新列表
+            STRU_QUICK_UPLOAD_RS rs;
+            rs.result = 1;
+            rs.timestamp = rq->timestamp;
+            rs.userid = rq->userid;
+            //发送
+            SendData( clientfd , (char*)&rs ,sizeof(rs));
+            //返回
+            return;
+        }
+    }
+    //不是秒传
+    //文件信息创建，打开文件
+    FileInfo * info = new FileInfo;
+    char strpath[1000] = "";
+    sprintf(strpath,"%s%d%s%s",DEF_PATH,rq->userid,rq->dir,rq->md5);
+    //DEF_PATH+ userid +dir + name-md5
+    info->absolutePath = strpath; //通过这个写数据库 打开文件 文件名字 md5
+    info->dir = rq->dir;
+    info->fid;
+    info->md5 = rq->md5;
+    info->name = rq->fileName;
+    info->size = rq->size;
+    info->time = rq->time;
+    info->type = rq->type;
+    //使用linux 文件io操作
+    info->fileFd = open(strpath,O_CREAT |O_WRONLY |O_TRUNC, 00777);
+    if(info->fileFd <0){
+        std::cout<<"file open fail"<<std::endl;
+        return;
+    }
+    //map存储文件信息
+    int64_t user_time = rq->userid * getNumber() + rq->timestamp;
+    m_mapTimestampToFileInfo.insert(user_time,info);
+
+    //数据库记录
+        //插入文件信息（引用计数 0 ，状态 0 -> 上传结束后改为1）
+        char sqlbuf[1000] = "";
+        sprintf(sqlbuf,"insert into t_file ( f_size,f_path ,f_MD5 ,f_count ,f_state ,f_type ) "
+                       "values (%d, '%s','%s', 0,0,'file');",rq->size,strpath,rq->md5);
+        bool res = m_sql->UpdataMysql(sqlbuf);
+        if(!res){
+            printf("update fail:%s\n",sqlbuf);
+        }
+        //查文件id
+        sprintf(sqlbuf,"select f_id from t_file where f_path = '%s' and f_MD5 = '%s'",strpath,rq->md5);
+        list<string>lstRes;
+        res = m_sql->SelectMysql(sqlbuf,1,lstRes);
+        if(!res){
+            printf("select fail:%s\n",sqlbuf);
+        }
+        if(lstRes.size()>0){
+            info->fid = stoi(lstRes.front());
+        }
+        lstRes.clear();
+        //插入用户文件关系（由于触发器 引用计数->1）
+        sprintf(sqlbuf,"insert into t_user_file ( u_id , f_id , f_dir , f_name , f_uploadtime )"
+                "values( %d , %d , '%s' , '%s' , '%s' );",rq->userid,info->fid,
+                rq->dir,rq->fileName,rq->time);
+        res = m_sql->UpdataMysql(sqlbuf);
+        if(!res){
+            printf("update fail:%s\n",sqlbuf);
+        }
+    //写回复包
+    STRU_UPLOAD_FILE_RS rs;
+    rs.fileid = info->fid;
+    rs.result = 1;
+    rs.timestamp = rq->timestamp;
+    rs.userid = rq->userid;
+
+    SendData(clientfd,(char*)&rs,sizeof(rs));
+}
+
+//文件块请求
+void CLogic::FileContentRq(sock_fd clientfd, char *szbuf, int nlen)
+{
+    _DEF_COUT_FUNC_
+    //拆包
+    STRU_FILE_CONTENT_RQ* rq = (STRU_FILE_CONTENT_RQ*)szbuf;
+
+    //获取文件信息
+    int64_t user_time = rq->userid * getNumber() + rq->timestamp;
+    FileInfo * info = nullptr;
+    if( !m_mapTimestampToFileInfo.find( user_time , info ) ){
+          cout<< "file not found" <<endl;
+          return;
+     }
+     STRU_FILE_CONTENT_RS rs;
+     //写入
+     int len = write (info->fileFd , rq->content , rq->len );
+     if ( len != rq->len ){
+         //失败 跳回到读取之前
+         rs.result = 0;
+         lseek ( info->fileFd , -1*len , SEEK_CUR );
+     } else {
+         //成功 pos更新位置
+         rs.result =1 ;
+         info->pos += len;
+         //看是否到达末尾
+         if ( info->pos >= info->size){
+            //是 关闭文件
+            close(info->fileFd);
+            //回收map节点
+            m_mapTimestampToFileInfo.erase(user_time);
+            delete info;
+            info = nullptr;
+            //更新数据库 把文件信息的状态更新为1,表示已完成
+            char sqlbuf[1000] = "";
+            sprintf(sqlbuf,"update t_file set f_state = 1 where f_id = %d;",rq->fileid);
+            bool res = m_sql->UpdataMysql(sqlbuf);
+            if(!res){
+                cout<<"update fail:"<<sqlbuf<<endl;
+            }
+         }
+     }
+     //返回结果
+     rs.fileid = rq->fileid;
+     rs.len = rq->len;
+     rs.timestamp = rq->timestamp;
+     rs.userid = rq->userid;
+     SendData(clientfd,(char*)&rs,sizeof(rs));
+}
+
+void CLogic::GetFileInfoRq(sock_fd clientfd, char *szbuf, int nlen)
+{
+    _DEF_COUT_FUNC_
+    //拆包
+    STRU_GET_FILE_INFO_RQ * rq = (STRU_GET_FILE_INFO_RQ *)szbuf;
+
+    //根据 id dir 查表(视图) 获取文件信息
+
+    char sqlbuf[1000] = "";
+    sprintf( sqlbuf , "select f_id , f_name , f_size , f_uploadtime , f_type from      user_file_info where u_id = %d and f_dir = '%s' and f_state = 1;" , rq->userid , rq->dir );
+    list<string> lstRes;
+    bool res = m_sql->SelectMysql( sqlbuf , 5 , lstRes );
+    if(!res ){
+        cout << "select fail:"<<sqlbuf<<endl;
+        return;
+    }
+    if( lstRes.size() == 0 ) return;
+    int count = lstRes.size() / 5;
+
+    //写回复包
+    int packlen = sizeof(STRU_GET_FILE_INFO_RS) + count * sizeof(STRU_FILE_INFO);
+    STRU_GET_FILE_INFO_RS * rs = (STRU_GET_FILE_INFO_RS *)malloc(packlen);
+
+    rs->init();
+    rs->count = count;
+    strcpy( rs->dir , rq->dir );
+
+    for(int i = 0;i< count;++i){
+        int f_id = stoi( lstRes.front() ); lstRes.pop_front();
+        string name = lstRes.front() ; lstRes.pop_front();
+        int f_size = stoi( lstRes.front() ); lstRes.pop_front();
+        string time = lstRes.front() ; lstRes.pop_front();
+        string f_type = lstRes.front() ; lstRes.pop_front();
+
+        rs->fileInfo[i].fileid = f_id;
+        strcpy( rs->fileInfo[i].fileType , f_type.c_str() ) ;
+        strcpy( rs->fileInfo[i].name , name.c_str() );
+        strcpy( rs->fileInfo[i].time , time.c_str() );
+        rs->fileInfo[i].size = f_size;
+    }
+
+    //发送
+    SendData(clientfd,(char*)rs,packlen);
+    //回收
+    free(rs);
+}
+
+//下载文件请求
+void CLogic::DownloadFileRq(sock_fd clientfd, char *szbuf, int nlen)
+{
+    _DEF_COUT_FUNC_;
+    //拆包
+    STRU_DOWNLOAD_FILE_RQ * rq = (STRU_DOWNLOAD_FILE_RQ *)szbuf;
+
+    //查数据库 查什么? f_name , f_path , f_MD5 , f_size
+    char sqlbuf[1000] = "";
+    sprintf( sqlbuf ,"select f_name , f_path , f_MD5 , f_size from user_file_info where u_id = %d and f_dir = '%s' and f_id = %d", rq->userid , rq->dir , rq->fileid );
+    list<string> lstRes;
+    bool res = m_sql->SelectMysql( sqlbuf , 4 , lstRes );
+    if( !res ){
+        cout << "select fail:"<< sqlbuf << endl;
+        return;
+    }
+    //如果没有 返回
+    if( lstRes.size() == 0 ) return;
+
+    string strName = lstRes.front(); lstRes.pop_front();
+    string strPath = lstRes.front(); lstRes.pop_front();
+    string strMD5 = lstRes.front(); lstRes.pop_front();
+    int size = stoi(lstRes.front() ); lstRes.pop_front();
+
+    //有 写文件信息
+    FileInfo * info = new FileInfo;
+    info->absolutePath = strPath;
+    info->dir = rq->dir;
+    info->fid = rq->fileid;
+
+    info->md5 = strMD5;
+    info->name = strName;
+    info->size = size ;
+    info->type = "file";
+
+    info->fileFd = open( info->absolutePath.c_str() , O_RDONLY );
+    if( info->fileFd <= 0 ){
+        cout << "file open fail" <<endl;
+        return;
+    }
+
+    //key求出来
+    int64_t user_time = rq->userid* getNumber() + rq->timestamp;
+    //存到map里面
+    m_mapTimestampToFileInfo.insert( user_time , info);
+
+    //发送文件头请求
+    STRU_FILE_HEADER_RQ headrq; 
+    strcpy( headrq.dir , rq->dir ) ;
+    headrq.fileid = rq->fileid ;
+    strcpy( headrq.fileName , info->name.c_str() ) ;
+    strcpy( headrq.md5, info->md5.c_str() ) ;
+    strcpy( headrq.fileType , "file");
+    headrq.size = info->size;
+    headrq.timestamp = rq->timestamp ;
+
+    SendData( clientfd , (char*)&headrq , sizeof(headrq) );
+}
+
+void CLogic::DownloadFolderRq(sock_fd clientfd, char *szbuf, int nlen)
+{
+    _DEF_COUT_FUNC_;
+    //拆包
+    STRU_DOWNLOAD_FOLDER_RQ * rq = (STRU_DOWNLOAD_FOLDER_RQ*)szbuf;
+    //查数据库表，拿到信息，查的属性：
+    //f_id , f_name , f_path , f_MD5 , f_size , f_dir , f_type
+    char sqlbuf[1000] = "";
+    sprintf( sqlbuf ,"select f_type ,f_id , f_name , f_path , f_MD5 , f_size ,f_dir from user_file_info where u_id = %d and f_dir = '%s' and f_id = %d;" , rq->userid , rq->dir , rq->fileid );
+    list<string> lstRes;
+    bool res = m_sql->SelectMysql( sqlbuf , 7 , lstRes);
+    if( !res ){
+       cout << "select fail:"<<sqlbuf <<endl;
+       return;
+    }
+    if(lstRes.size() == 0) return;
+    string type = lstRes.front(); lstRes.pop_front();
+    int timestamp = rq->timestamp;
+    //下载文件夹
+    DownloadFolder(rq->userid,rq->timestamp,clientfd,lstRes);
+}
+void CLogic::DownloadFolder(int userid, int& timestamp, sock_fd clientfd,list<string>&lstRes)
+{
+    //顺序一致
+    int fileid = stoi(lstRes.front() ); lstRes.pop_front();
+    string strName = lstRes.front(); lstRes.pop_front();
+    string strPath = lstRes.front(); lstRes.pop_front();
+    string strMD5 = lstRes.front(); lstRes.pop_front();
+    int size = stoi(lstRes.front() ); lstRes.pop_front();
+    string dir = lstRes.front(); lstRes.pop_front();
+    //string type = lstRes.front(); lstRes.pop_front();
+    //发送创建文件夹请求
+    STRU_FOLDER_HEADER_RQ rq;
+    rq.timestamp = ++timestamp;
+    strcpy(rq.dir,dir.c_str());
+    rq.fileid = fileid;
+    strcpy(rq.fileName,strName.c_str());
+    SendData(clientfd,(char*)&rq,sizeof(rq));
+    //拼接路径
+    string newdir = dir + strName + "/";
+    //查询 newdir userid 所有文件信息（包含type）
+    char sqlbuf[1000] = "";
+    sprintf( sqlbuf , "select f_type ,f_id , f_name , f_path , f_MD5 , f_size ,f_dir from user_file_info where u_id = %d and f_dir = '%s' ;" ,userid , newdir.c_str() );
+    list<string> newlstRes;
+    bool res = m_sql->SelectMysql( sqlbuf , 7 , newlstRes);
+    if( !res ){
+       cout << "select fail:"<<sqlbuf <<endl;
+       return;
+    }
+    while(newlstRes.size() != 0){
+        string type = newlstRes.front(); newlstRes.pop_front();
+        if(type == "file"){
+            //如果是文件，下载文件流程
+            DownloadFile(userid, timestamp, clientfd, newlstRes);
+        }else{
+            //如果是文件夹，递归
+            DownloadFolder(userid, timestamp, clientfd, newlstRes);
+        }
+    }
+}
+void CLogic::DownloadFile(int userid,int& timestamp,sock_fd clientfd,list<string>&lstRes){
+    int fileid = stoi(lstRes.front() ); lstRes.pop_front();
+    string strName = lstRes.front(); lstRes.pop_front();
+    string strPath = lstRes.front(); lstRes.pop_front();
+    string strMD5 = lstRes.front(); lstRes.pop_front();
+    int size = stoi(lstRes.front() ); lstRes.pop_front();
+    string dir = lstRes.front(); lstRes.pop_front();
+    string type = lstRes.front(); lstRes.pop_front();
+//  fileid  dir  timestamp  clientfd
+    //有 写文件信息
+    FileInfo * info = new FileInfo;
+    info->absolutePath = strPath;
+    info->dir = dir;
+    info->fid = fileid;
+
+    info->md5 = strMD5;
+    info->name = strName;
+    info->size = size ;
+    info->type = "file";
+
+    info->fileFd = open( info->absolutePath.c_str() , O_RDONLY );
+    if( info->fileFd <= 0 ){
+        cout << "file open fail" <<endl;
+        return;
+    }
+
+    //key求出来
+    int64_t user_time = userid* getNumber() + (++timestamp);
+    //存到map里面
+    m_mapTimestampToFileInfo.insert( user_time , info);
+
+    //发送文件头请求
+    STRU_FILE_HEADER_RQ headrq;
+    strcpy( headrq.dir , dir.c_str() );
+    headrq.fileid = fileid ;
+    strcpy( headrq.fileName , info->name.c_str() ) ;
+    strcpy( headrq.md5, info->md5.c_str() ) ;
+    strcpy( headrq.fileType , "file");
+    headrq.size = info->size;
+    headrq.timestamp = timestamp ;
+
+    SendData( clientfd , (char*)&headrq , sizeof(headrq) );
+}
+
+void CLogic::DeleteFileRq(sock_fd clientfd, char *szbuf, int nlen)
+{
+    //拆包
+    STRU_DELETE_FILE_RQ * rq = (STRU_DELETE_FILE_RQ *)szbuf;
+    //id列表
+    for(int i = 0;i< rq->fileCount; ++i){
+        int fileid = rq->fileidArray[i];
+        //删除每一项
+        DeleteOneItem(rq->userid,fileid,rq->dir);
+    }
+    //写回复
+    STRU_DELETE_FILE_RS rs;
+    rs.result = 1;
+    strcpy(rs.dir,rq->dir);
+    SendData(clientfd,(char*)&rs,sizeof(rs));
+}
+void CLogic::DeleteOneItem(int userid,int fileid,string dir){
+    //删除文件需要 u_id f_dir f_id
+    //需要知道到底是什么类型  type  name  path
+    //再次查询 id 看能不能找到数据库记录 ，如果不能 ，删除本地文件
+    char sqlbuf[1000] = "";
+    sprintf( sqlbuf , "select f_type,f_name,f_path from user_file_info where u_id = %d and f_id = %d and f_dir = '%s';" ,userid, fileid,dir.c_str() );
+    list<string> lst;
+    bool res = m_sql->SelectMysql( sqlbuf,3,lst);
+    if(!res)
+    {
+        cout << "SelectMysql fail:"<<sqlbuf <<endl;return;
+    }
+    if(lst.size() == 0) return;
+    string type = lst.front();lst.pop_front();
+    string name = lst.front();lst.pop_front();
+    string path = lst.front();lst.pop_front();
+    if( type == "file" ){
+        DeleteFile( userid , fileid , dir , path );
+    }else{
+        DeleteFolder( userid , fileid , dir , name );
+    }
+}
+void CLogic::DeleteFile( int userid , int fileid , string dir , string path )
+{
+    //删除用户文件对应的关系
+    char sqlbuf[1000] = "";
+    sprintf( sqlbuf , "delete from t_user_file where u_id = %d and f_id = %d and f_dir = '%s';" , userid , fileid , dir.c_str() );
+    bool res = m_sql->UpdataMysql( sqlbuf);
+    if(!res)
+    {
+        cout << "delete fail:"<<sqlbuf <<endl;return;
+    }
+    //再次查询 id 看能不能找到数据库记录 ，如果不能 ，删除本地文件
+    sprintf( sqlbuf , "select f_id from t_file where f_id = %d" , fileid );
+    list<string> lst;
+    res = m_sql->SelectMysql( sqlbuf,1,lst);
+    if(!res)
+    {
+        cout << "SelectMysql fail:"<<sqlbuf <<endl;return;
+    }
+    if(lst.size() == 0){
+        unlink(path.c_str());  //文件io 删除文件
+    }
+}
+void CLogic::DeleteFolder( int userid , int fileid , string dir , string name )
+{
+    //删除用户文件对应的关系 u_id f_dir f_id
+    char sqlbuf[1000] = "";
+    sprintf( sqlbuf , "delete from t_user_file where u_id = %d and f_id = %d and f_dir = '%s';" , userid , fileid , dir.c_str() );
+    bool res = m_sql->UpdataMysql( sqlbuf);
+    if(!res)
+    {
+        cout << "delete fail:"<<sqlbuf <<endl;return;
+    }
+    //拼接新路径
+    std::string newdir = dir + name + "/";
+    //查表 根据新路径查表 得到列表 f_id f_type name path
+    sprintf( sqlbuf , "select f_type,f_id,f_name,f_path from user_file_info where u_id = %d  and f_dir = '%s';" ,userid,newdir.c_str() );
+    list<string> lst;
+    res = m_sql->SelectMysql( sqlbuf,4,lst);
+    if(!res)
+    {
+        cout << "SelectMysql fail:"<<sqlbuf <<endl;return;
+    }
+    while( lst.size() != 0 )
+    {
+        //循环
+        string type = lst.front(); lst.pop_front();
+        int fileid = stoi( lst.front() ); lst.pop_front();
+        string name = lst.front(); lst.pop_front();
+        string path = lst.front(); lst.pop_front();
+        if(type == "file"){
+            //如果是文件
+            DeleteFile( userid ,  fileid , newdir ,  path );
+        }else{
+            //如果是文件夹
+            DeleteFolder( userid ,  fileid , newdir ,  name);
+        }
+    }
+}
+
+//文件头回复
+void CLogic::FileHeaderRs(sock_fd clientfd, char *szbuf, int nlen)
+{
+    _DEF_COUT_FUNC_;
+    //拆包
+    STRU_FILE_HEADER_RS* rs = (STRU_FILE_HEADER_RS*)szbuf;
+
+    //拿到文件信息
+    int64_t user_time = rs->userid*getNumber()+ rs->timestamp;
+    FileInfo* info = nullptr;
+    if( !m_mapTimestampToFileInfo.find( user_time , info )) return;
+
+    //发文件内容请求
+    STRU_FILE_CONTENT_RQ rq;
+    //读文件
+    rq.len = read( info->fileFd , rq.content , _DEF_BUFFER );
+    if( rq.len < 0 ){
+        perror( "read file error:");
+        return;
+    }
+    rq.fileid = rs->fileid ;
+    rq.timestamp = rs->timestamp;
+    rq.userid = rs->userid ;
+
+    SendData( clientfd , (char*)&rq , sizeof(rq) );
+}
+
+//文件内容回复
+void CLogic::FileContentRs(sock_fd clientfd, char *szbuf, int nlen)
+{
+    _DEF_COUT_FUNC_;
+    //拆包
+    STRU_FILE_CONTENT_RS * rs = (STRU_FILE_CONTENT_RS *)szbuf;
+
+    //文件信息结构
+    int64_t user_time = rs->userid * getNumber() + rs->timestamp;
+    FileInfo* info = nullptr;
+    if( !m_mapTimestampToFileInfo.find( user_time , info )) return;
+    //判断是否成功
+    if( rs->result != 1 ){
+        //不成功 跳回去
+        lseek( info->fileFd , -1*(rs->len) , SEEK_CUR );
+    }else{
+        //成功  pos +=len
+        info->pos += rs->len;
+        //判断是否结束
+        if( info->pos >= info->size ){
+            //是 关闭文件 回收 退出
+            close( info->fileFd );
+            m_mapTimestampToFileInfo.erase( user_time);
+            delete info;
+            info = nullptr;
+            return;
+            }
+     }
+    //写文件内容请求
+    STRU_FILE_CONTENT_RQ rq;
+    //读文件
+    rq.len = read( info->fileFd , rq.content , _DEF_BUFFER );
+    if( rq.len == 0 ) return;
+    if( rq.len < 0 ){
+        perror( "read fail");
+        return;
+    }
+    rq.fileid = rs->fileid;
+    rq.timestamp = rs->timestamp;
+    rq.userid = rs->userid;
+
+    //发送
+    SendData(clientfd,(char*)&rq,sizeof(rq));
+}
+
+//新建文件夹请求
+void CLogic::AddFolderRq(sock_fd clientfd, char *szbuf, int nlen)
+{
+    _DEF_COUT_FUNC_;
+    STRU_ADD_FOLDER_RQ * rq = (STRU_ADD_FOLDER_RQ *)szbuf;
+
+    //数据库写表 插入文件信息
+    //t_file  f_size , f_path , f_count , f_MD5 , f_state , f_type
+    char pathbuf[1000] ="";
+    sprintf(pathbuf , "%s%d%s%s", DEF_PATH , rq->userid , rq->dir , rq->fileName );
+    ///root/id/dir/name
+
+    char sqlbuf[1000] ="";
+    sprintf( sqlbuf , "insert into t_file ( f_size , f_path , f_count , f_MD5 , f_state , f_type ) values ( 0 , '%s', 0, '?' , 1 , 'folder');", pathbuf );
+    bool res = m_sql->UpdataMysql( sqlbuf );
+    if(!res ){
+        cout << "update fail:"<<sqlbuf <<endl;
+        return;
+    }
+
+    //查询 id
+    sprintf(sqlbuf,"select f_id from t_file where f_path = '%s';",pathbuf);
+    list<string>lstRes;
+    res = m_sql->SelectMysql(sqlbuf,1,lstRes);
+    if(!res ){
+        cout << "selectMysql fail:"<<sqlbuf <<endl;
+        return;
+    }
+    if(lstRes.size() == 0) return;
+    int id = stoi(lstRes.front()); lstRes.pop_front();
+
+    //写入用户文件关系 -- 隐藏 触发器引用计数会+1
+    //u_id , f_id ,f_dir ,f_name , f_uploadtime
+    sprintf( sqlbuf , "insert into t_user_file (u_id , f_id ,f_dir ,f_name , f_uploadtime ) values ( %d , %d , '%s' , '%s' , '%s');", rq->userid , id , rq->dir ,rq->fileName , rq->time );
+    res = m_sql->UpdataMysql( sqlbuf );
+    if(!res ){
+        cout << "update fail:"<<sqlbuf <<endl;
+        return;
+    }
+    //创建目录
+    umask(0);
+    mkdir( pathbuf , 0777);
+
+    //写回复
+    STRU_ADD_FOLDER_RS rs;
+    rs.result = 1;
+    rs.timestamp = rq->timestamp;
+    rs.userid = rq->userid;
+    //发送
+    SendData(clientfd,(char*)&rs,sizeof(rs));
+}
+
+void CLogic::ShareFileRq(sock_fd clientfd, char *szbuf, int nlen)
+{
+    _DEF_COUT_FUNC_;
+    //拆包
+    STRU_SHARE_FILE_RQ *rq = (STRU_SHARE_FILE_RQ*)szbuf;
+    //随机生成分享链接
+    //分享码规则 9位分享码
+    int link = 0;
+    do{
+        link = 1 + random()%9; //1-9
+        link *= 1000000000;
+        link += random()%1000000000;
+        //去重 查链接是否已经存在
+        char sqlbuf[1000] = "";
+        sprintf(sqlbuf,"select s_link from t_user_file where s_link = %d;",link);
+        list<string>lstRes;
+        bool res = m_sql->SelectMysql(sqlbuf,1,lstRes);
+        if(!res){
+            cout<<"select fail"<<sqlbuf<<endl;
+        }
+        if(lstRes.size()>0){
+            link = 0;
+        }
+    }while(link == 0);
+
+    //遍历所有文件，将其分享链接设置
+    int itemCount = rq->itemCount;
+    for(int i =0;i<itemCount;++i){
+        ShareItem(rq->userid,rq->fileidArray[i],rq->dir,rq->shareTime,link);
+    }
+    //写回复
+    STRU_SHARE_FILE_RS rs;
+    rs.result = 1;
+    SendData(clientfd,(char*)&rs,sizeof(rs));
+}
+
+//获取个人分享的所有文件信息
+void CLogic::MyShareRq(sock_fd clientfd, char *szbuf, int nlen)
+{
+    //拆包
+    STRU_MY_SHARE_RQ * rq = (STRU_MY_SHARE_RQ * )szbuf;
+    //rq->userid;
+    //根据id 查询 获得分享文件列表
+    //查的内容 f_name f_size s_linkTime s_link
+    char sqlbuf[1000] = "";
+    sprintf( sqlbuf , "select f_name ,f_size, s_linkTime ,s_link from user_file_info where u_id = %d and s_link is not null  and s_linkTime is not null;" , rq->userid );
+    list<string> lst;
+    bool res = m_sql->SelectMysql( sqlbuf , 4 , lst );
+    if(!res ){
+        cout << "select fail:"<<sqlbuf << endl; return;
+    }
+    int count = lst.size();
+    if( (count/4 == 0 ) || ( count %4 != 0 ) ) return;
+
+    count /= 4;
+    //写回复
+    int packlen = sizeof( STRU_MY_SHARE_RS ) + count* sizeof( STRU_MY_SHARE_FILE );
+
+    STRU_MY_SHARE_RS *rs = (STRU_MY_SHARE_RS *)malloc(packlen);
+    rs->init();
+    rs->itemCount = count;
+    for( int i = 0 ; i < count ; ++i){
+        string name = lst.front(); lst.pop_front();
+        int size = stoi( lst.front()); lst.pop_front();
+        string time =lst.front(); lst.pop_front();
+        int link = stoi(lst.front()); lst.pop_front();
+
+        strcpy( rs->items[i].name , name.c_str() );
+        rs->items[i].size =size;
+        strcpy( rs->items[i].time , time.c_str() );
+        rs->items[i].shareLink = link;
+    }
+
+    //发送
+    SendData( clientfd , (char*)rs , packlen );
+
+    free(rs);
+}
+
+void CLogic::GetShareRq(sock_fd clientfd, char *szbuf, int nlen)
+{
+    _DEF_COUT_FUNC_;
+    //拆包
+    STRU_GET_SHARE_RQ * rq = (STRU_GET_SHARE_RQ *)szbuf;
+    //根据分享码 查询到一系列文件
+    //查询属性: f_id  f_name f_dir(分享人的) f_type u_id(分享人的)
+    /*select f_id , f_name, f_dir , f_type ,u_id from user_file_info where s_link = 181315416;*/
+    char sqlbuf[1000] ="";
+    sprintf( sqlbuf , "select f_id , f_name, f_dir , f_type ,u_id from user_file_info where s_link = %d;" , rq->shareLink );
+    list<string > lst;
+    bool res = m_sql->SelectMysql( sqlbuf , 5, lst );
+    if(!res ){
+        cout << "select fail :" << sqlbuf <<endl;return;
+    }
+
+    STRU_GET_SHARE_RS rs;
+    if( lst.size() == 0 ){
+        rs.result = 0;
+        SendData( clientfd , (char*)&rs , sizeof(rs));
+        return;
+    }
+    rs.result = 1;
+    if( lst.size() %5 != 0 ) return;
+    //遍历文件列表
+    while( lst.size() != 0 ){
+        int fileid = stoi (lst.front() ); lst.pop_front();
+        string name = lst.front(); lst.pop_front();
+        string fromdir = lst.front(); lst.pop_front();
+        string type = lst.front(); lst.pop_front();
+        int fromuserid = stoi (lst.front() ); lst.pop_front();
+
+        if( type == "file"){
+        //如果是文件
+            //插入信息到 用户文件关系表
+            GetShareByFile(rq->userid,fileid,rq->dir,name,rq->time);
+        }else{
+        //如果是文件夹
+            //插入信息到 用户文件关系表
+            //拼接路径  获取人目录 /->/06/  分享人的目录 /->/06/
+            //根据新路径 在分享人那边查询 文件夹下的文件
+            //遍历列表 --> 递归
+            GetShareByFolder(rq->userid,fileid,rq->dir,name,rq->time,fromuserid,fromdir);
+            }
+        }
+        //写回复包
+        strcpy( rs.dir , rq->dir );
+        //发送
+        SendData( clientfd , (char*)&rs , sizeof(rs) );
+}
+void CLogic::GetShareByFile( int userid, int fileid , string dir , string name , string time )
+{
+    char sqlbuf[1000] = "";
+    sprintf( sqlbuf , "insert into t_user_file ( u_id , f_id , f_dir , f_name , f_uploadtime ) values( %d , %d , '%s' , '%s' , '%s' );", userid , fileid, dir.c_str() , name.c_str() , time.c_str() );
+
+    bool res = m_sql->UpdataMysql( sqlbuf );
+    if( !res ){
+        printf( "update fail:%s\n" , sqlbuf );
+    }
+}
+void CLogic::GetShareByFolder( int userid , int fileid , string dir , string name , string time , int fromuserid , string fromdir )
+{
+    //是文件夹
+    //插入信息到 用户文件关系表
+    GetShareByFile( userid , fileid , dir , name , time );
+    //拼接路径
+    //获取人目录 /->/06/
+    string newdir = dir + name + "/";
+    //分享人的目录 /->/06/
+    string newfromdir = fromdir + name + "/";
+
+    //根据新路径 在分享人那边查询 文件夹下的文件
+    char sqlbuf[1000] ="";
+    sprintf( sqlbuf , "select f_id , f_name , f_type from user_file_info where u_id = %d and f_dir = '%s';", fromuserid , newfromdir.c_str() );
+    list<string > lst;
+    bool res = m_sql->SelectMysql( sqlbuf , 3 , lst );
+    if(!res ){
+        cout << "select fail :" << sqlbuf <<endl;return;
+    }
+    //遍历列表
+    while( lst.size() != 0 ){
+        int fileid = stoi( lst.front()); lst.pop_front();
+        string name = lst.front(); lst.pop_front();
+        string type = lst.front(); lst.pop_front();
+
+        if( type == "file"){
+        //是文件
+            GetShareByFile( userid , fileid , newdir , name , time );
+        }else{
+        //是文件夹 ->递归
+            GetShareByFolder( userid , fileid , newdir , name , time , fromuserid , newfromdir );
+        }
+    }
+}
+
+
+void CLogic::ShareItem(int userid, int fileid, string dir, string time, int link)
+{
+    char sqlbuf[1000] = "";
+    sprintf(sqlbuf,"update t_user_file set s_link = '%d',s_linkTime = '%s' where u_id = %d and f_id = %d and f_dir = '%s';",link,time.c_str(),userid,fileid,dir.c_str());
+    list<string>lstRes;
+    bool res = m_sql->UpdataMysql(sqlbuf);
+    if(!res){
+        cout<<"UpdataMysql fail"<<sqlbuf<<endl;
+        return;
+    }
+}
+Mysql.cpp:
+#include "Mysql.h"
+
+
+
+int CMysql::ConnectMysql(const char* server,const char* user,const char* password, const char* database)
+{
+    conn = mysql_init(NULL);  // 创建MYSQL对象。NULL表示加载默认值。
+    mysql_set_character_set(conn,"utf8");//设置字符集为UTF8
+    if(!mysql_real_connect(conn,server,user,password,database,0,NULL,0))//连接数据库
+    {
+        return FALSE;// 连接失败，返回FALSE
+    }
+    pthread_mutex_init(&m_lock , NULL); // 初始化互斥锁
+
+    return TRUE;  // 连接成功，返回TRUE
+}
+
+int CMysql::SelectMysql(char* szSql,int nColumn,list<string>& lst)
+{
+    MYSQL_RES * results = NULL;
+
+    pthread_mutex_lock(&m_lock ); // 加锁
+
+    if(mysql_query(conn,szSql)) {  // 查询SQL是否合法
+        pthread_mutex_unlock(&m_lock );  // 查询失败，解锁并返回FALSE
+        return FALSE;  
+    }
+    results = mysql_store_result(conn);  // 将结果放在result中
+    pthread_mutex_unlock(&m_lock );   // 解锁
+
+    if(NULL == results)return FALSE;   // result为空，返回FALSE
+    MYSQL_ROW record;     // 定义记录行
+    while((record = mysql_fetch_row(results)))  // 遍历查询结果
+    {
+        for(int i=0; i<nColumn; i++)   
+        {
+            lst.push_back( record[i] );  // 将查询结果存入list
+        }
+    }
+    return TRUE;  // 查询成功，返回TRUE
+}
+
+
+int CMysql::UpdataMysql(char *szsql)
+{
+    if(!szsql)return FALSE;   // SQL为空，返回FALSE
+    pthread_mutex_lock(&m_lock );   // 加锁
+    if(mysql_query(conn,szsql)){    // 执行SQL语句
+        pthread_mutex_unlock(&m_lock );  // 执行失败，解锁并返回FALSE
+        return FALSE;
+    }
+    pthread_mutex_unlock(&m_lock );  // 解锁
+    return TRUE;   // SQL执行成功，返回TRUE
+}
+
+void CMysql::DisConnect()
+{
+    mysql_close(conn);  // 关闭数据库连接
+}
